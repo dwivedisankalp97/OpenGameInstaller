@@ -1,4 +1,5 @@
-import { join } from 'path';
+import { fileURLToPath } from 'url';
+import { isAbsolute, join, relative, resolve } from 'path';
 import { quote as shellQuote } from 'shell-quote';
 import {
   registerInstanceBridgeHandlers,
@@ -392,6 +393,44 @@ export function sendAskForInput(
 
 const ogiDebug = () => (process.env.OGI_DEBUG ?? 'false') === 'true';
 
+function isPathInside(candidatePath: string, rootPath: string): boolean {
+  const relativePath = relative(resolve(rootPath), resolve(candidatePath));
+  return (
+    relativePath === '' ||
+    (!relativePath.startsWith('..') && !isAbsolute(relativePath))
+  );
+}
+
+function isAllowedRendererNavigation(navigationUrl: string): boolean {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(navigationUrl);
+  } catch {
+    console.error('Blocked navigation to malformed URL:', navigationUrl);
+    return false;
+  }
+
+  if (isDev() && parsedUrl.origin === 'http://localhost:8080') {
+    return true;
+  }
+
+  if (parsedUrl.protocol !== 'file:') {
+    return false;
+  }
+
+  let targetPath: string;
+  try {
+    targetPath = fileURLToPath(parsedUrl);
+  } catch {
+    return false;
+  }
+
+  const appRoot = app.getAppPath();
+  return [join(appRoot, 'public'), join(appRoot, 'out', 'renderer')].some(
+    (allowedRoot) => isPathInside(targetPath, allowedRoot)
+  );
+}
+
 /**
  * Runs when the main app page has finished loading in the main window (second ready-to-show).
  */
@@ -560,19 +599,7 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
   });
 
   mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(navigationUrl);
-    } catch {
-      event.preventDefault();
-      console.error('Blocked navigation to malformed URL:', navigationUrl);
-      return;
-    }
-
-    if (
-      parsedUrl.origin !== 'http://localhost:8080' &&
-      parsedUrl.protocol !== 'file:'
-    ) {
+    if (!isAllowedRendererNavigation(navigationUrl)) {
       event.preventDefault();
       console.warn(`Blocked navigation to: ${navigationUrl}`);
     }
