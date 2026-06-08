@@ -1,15 +1,46 @@
 import { dialog, ipcMain, shell } from 'electron';
 import { __dirname } from '@/electron/manager/manager.paths.js';
-import { join } from 'path';
+import { isAbsolute, relative, resolve } from 'path';
 import * as fs from 'fs';
 import { sendIPCMessage } from '@/electron/main.js';
 import * as fsAsync from 'fs/promises';
 import { extraction } from 'ogi-addon';
 
+function isAppRelativePath(pathInput: string): boolean {
+  return pathInput.startsWith('./') || pathInput.startsWith('.\\');
+}
+
+function isPathInsideDirectory(pathInput: string, directory: string): boolean {
+  const relativePath = relative(resolve(directory), resolve(pathInput));
+  return (
+    relativePath === '' ||
+    (!relativePath.startsWith('..') && !isAbsolute(relativePath))
+  );
+}
+
+function resolveFsPath(pathInput: unknown): string {
+  if (typeof pathInput !== 'string') {
+    throw new Error('Filesystem path must be a string');
+  }
+
+  if (!isAppRelativePath(pathInput)) {
+    return pathInput;
+  }
+
+  const resolvedPath = resolve(__dirname, pathInput);
+  if (!isPathInsideDirectory(resolvedPath, __dirname)) {
+    throw new Error('App-relative filesystem path escapes app directory');
+  }
+  return resolvedPath;
+}
+
 export default function handler() {
   ipcMain.on('fs:read', (event, arg) => {
-    if (String(arg).startsWith('./')) {
-      arg = join(__dirname, arg);
+    try {
+      arg = resolveFsPath(arg);
+    } catch (err) {
+      event.returnValue = err;
+      return;
     }
     fs.readFile(arg, 'utf-8', (err, data) => {
       if (err) {
@@ -22,8 +53,11 @@ export default function handler() {
   });
 
   ipcMain.on('fs:exists', (event, arg) => {
-    if (String(arg).startsWith('./')) {
-      arg = join(__dirname, arg);
+    try {
+      arg = resolveFsPath(arg);
+    } catch {
+      event.returnValue = false;
+      return;
     }
     fs.access(arg, (err) => {
       if (err) {
@@ -34,8 +68,11 @@ export default function handler() {
     });
   });
   ipcMain.on('fs:write', (event, arg) => {
-    if (String(arg.path).startsWith('./')) {
-      arg.path = join(__dirname, arg.path);
+    try {
+      arg.path = resolveFsPath(arg.path);
+    } catch (err) {
+      event.returnValue = err;
+      return;
     }
     fs.writeFile(arg.path, arg.data, (err) => {
       if (err) {
@@ -47,8 +84,11 @@ export default function handler() {
     });
   });
   ipcMain.on('fs:mkdir', (event, arg) => {
-    if (String(arg).startsWith('./')) {
-      arg = join(__dirname, arg);
+    try {
+      arg = resolveFsPath(arg);
+    } catch (err) {
+      event.returnValue = err;
+      return;
     }
     fs.mkdir(arg, { recursive: true }, (err) => {
       if (err) {
@@ -60,8 +100,11 @@ export default function handler() {
     });
   });
   ipcMain.on('fs:show-file-loc', (event, path) => {
-    if (String(path).startsWith('./')) {
-      path = join(__dirname, path);
+    try {
+      path = resolveFsPath(path);
+    } catch {
+      event.returnValue = false;
+      return;
     }
 
     if (!fs.existsSync(path)) {
@@ -81,21 +124,14 @@ export default function handler() {
   });
 
   ipcMain.handle('fs:get-files-in-dir', async (_, arg) => {
-    if (String(arg).startsWith('./')) {
-      arg = join(__dirname, arg);
-    }
+    arg = resolveFsPath(arg);
     const files = fs.readdirSync(arg);
     return files;
   });
 
   ipcMain.handle('fs:delete', async (_, arg) => {
-    if (String(arg).startsWith('./')) {
-      arg = join(__dirname, arg);
-    }
     try {
-      if (String(arg).startsWith('./')) {
-        arg = join(__dirname, arg);
-      }
+      arg = resolveFsPath(arg);
       await fsAsync.rm(arg, { recursive: true, force: true });
       return 'success';
     } catch (err) {
@@ -105,14 +141,9 @@ export default function handler() {
   ipcMain.handle(
     'fs:move',
     async (_, arg: { source: string; destination: string }) => {
-      let { source, destination } = arg;
-      if (String(source).startsWith('./')) {
-        source = join(__dirname, source);
-      }
-      if (String(destination).startsWith('./')) {
-        destination = join(__dirname, destination);
-      }
       try {
+        const source = resolveFsPath(arg.source);
+        const destination = resolveFsPath(arg.destination);
         await fsAsync.rename(source, destination);
         return 'success';
       } catch (err) {
@@ -123,9 +154,7 @@ export default function handler() {
   );
   ipcMain.on('fs:delete:sync', async (event, arg) => {
     try {
-      if (String(arg).startsWith('./')) {
-        arg = join(__dirname, arg);
-      }
+      arg = resolveFsPath(arg);
       await fsAsync.rm(arg, { recursive: true, force: true });
       event.returnValue = 'success';
     } catch (err) {
@@ -134,7 +163,9 @@ export default function handler() {
     }
   });
   ipcMain.handle('fs:extract-rar', async (_, arg) => {
-    const { rarFilePath, outputDir, downloadId } = arg;
+    const rarFilePath = resolveFsPath(arg.rarFilePath);
+    const outputDir = resolveFsPath(arg.outputDir);
+    const { downloadId } = arg;
 
     if (!fs.existsSync(rarFilePath)) {
       throw new Error('RAR file does not exist');
@@ -186,16 +217,20 @@ export default function handler() {
   });
 
   ipcMain.on('fs:stat', async (event, arg: { path: string }) => {
-    let stat = fs.statSync(arg.path);
-    event.returnValue = {
-      isDirectory: stat.isDirectory(),
-      isFile: stat.isFile(),
-      isSymbolicLink: stat.isSymbolicLink(),
-      isBlockDevice: stat.isBlockDevice(),
-      isCharacterDevice: stat.isCharacterDevice(),
-      isFIFO: stat.isFIFO(),
-      isSocket: stat.isSocket(),
-    };
+    try {
+      let stat = fs.statSync(resolveFsPath(arg.path));
+      event.returnValue = {
+        isDirectory: stat.isDirectory(),
+        isFile: stat.isFile(),
+        isSymbolicLink: stat.isSymbolicLink(),
+        isBlockDevice: stat.isBlockDevice(),
+        isCharacterDevice: stat.isCharacterDevice(),
+        isFIFO: stat.isFIFO(),
+        isSocket: stat.isSocket(),
+      };
+    } catch (err) {
+      event.returnValue = err;
+    }
   });
 
   ipcMain.handle(
@@ -205,7 +240,9 @@ export default function handler() {
       arg: { zipFilePath: string; outputDir: string; downloadId?: string }
     ) => {
       try {
-        const { zipFilePath, outputDir, downloadId } = arg;
+        const zipFilePath = resolveFsPath(arg.zipFilePath);
+        const outputDir = resolveFsPath(arg.outputDir);
+        const { downloadId } = arg;
 
         if (!fs.existsSync(zipFilePath)) {
           throw new Error('ZIP file does not exist');
