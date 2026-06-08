@@ -71,7 +71,8 @@ Download path construction is part of the app's core workflow and feeds directly
 
 ## Push Status
 
-- Ready to push.
+- Initial branch commit pushed to `origin/fix-sanitize-download-path-segments`.
+- Final local PR-note status correction is ready to push; its push approval timed out before the command ran, so it was not retried.
 
 ## Risks
 
