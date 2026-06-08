@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import type { LibraryInfo, OGIAddonSDKEventListener } from '@ogi-sdk/connect';
 import { restartAddonServer } from '@/electron/handlers/handler.addon.js';
+import { isLocalAddonSource } from '@/electron/manager/manager.addon-paths.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
 import { addonServer } from '@/electron/server/addon-server.js';
 
@@ -33,7 +34,7 @@ export async function deleteInstalledAddon(
   if (!client.addonInfo) {
     return { success: false, message: 'Client has no addon info' };
   }
-  if (!client.addonLink || client.addonLink.startsWith('local:')) {
+  if (!client.addonLink || isLocalAddonSource(client.addonLink)) {
     return {
       success: false,
       message:
