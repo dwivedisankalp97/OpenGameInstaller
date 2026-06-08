@@ -78,12 +78,22 @@ export function getConfigClientOption<T>(id: string): T | null {
   return JSON.parse(config) as T;
 }
 
-function configuredAddonId(addon: string): string {
-  if (addon.startsWith('local:')) {
-    return addon.split(/[/\\]/).filter(Boolean).pop() ?? addon;
-  }
+const LOCAL_ADDON_PREFIX = 'local:';
 
-  return addon.split(/[/\\]/).filter(Boolean).pop() ?? addon;
+function trimTrailingSeparators(value: string): string {
+  return value.replace(/[\\/]+$/, '');
+}
+
+function configuredAddonId(addon: string): string {
+  const source = addon.trim();
+  const pathSource = source.startsWith(LOCAL_ADDON_PREFIX)
+    ? source.slice(LOCAL_ADDON_PREFIX.length).trim()
+    : source.split(/[?#]/, 1)[0];
+  const addonId =
+    trimTrailingSeparators(pathSource).split(/[/\\]/).filter(Boolean).pop() ??
+    source;
+
+  return addonId.replace(/\.git$/i, '');
 }
 
 function configuredAddonIds(): string[] {
