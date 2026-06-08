@@ -529,8 +529,9 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
     width: gameLaunchMode ? 1280 : 1000,
     height: gameLaunchMode ? 720 : 700,
     webPreferences: {
-      nodeIntegration: true,
+      nodeIntegration: false,
       contextIsolation: true,
+      sandbox: false,
       devTools: ogiDebug() || isDev(),
       preload: join(app.getAppPath(), 'out/preload/index.mjs'),
     },
@@ -541,6 +542,21 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
     icon: join(app.getAppPath(), 'public/favicon.ico'),
     autoHideMenuBar: true,
     show: false,
+  });
+
+  mainWindow.webContents.on(
+    'did-fail-load',
+    (_, errorCode, errorDescription) => {
+      console.error(
+        `[renderer] failed to load: ${errorCode} ${errorDescription}`
+      );
+    }
+  );
+  mainWindow.webContents.on('render-process-gone', (_, details) => {
+    console.error('[renderer] render process gone:', details);
+  });
+  mainWindow.webContents.on('preload-error', (_, preloadPath, error) => {
+    console.error(`[renderer] preload failed: ${preloadPath}`, error);
   });
 
   mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
