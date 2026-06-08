@@ -27,8 +27,9 @@ function createSplashWindow(): BrowserWindow {
     transparent: false,
     alwaysOnTop: true,
     webPreferences: {
-      nodeIntegration: true,
+      nodeIntegration: false,
       contextIsolation: true,
+      sandbox: false,
       devTools: false,
       preload: join(app.getAppPath(), 'out/preload/splash.mjs'),
     },
