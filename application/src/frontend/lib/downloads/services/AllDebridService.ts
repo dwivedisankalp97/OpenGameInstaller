@@ -4,6 +4,7 @@ import { currentDownloads, createNotification } from '@/frontend/store';
 import { getDownloadPath } from '@/frontend/lib/core/fs';
 import { listenUntilDownloadReady } from '@/frontend/lib/downloads/events';
 import { updateDownloadStatus } from '@/frontend/lib/downloads/lifecycle';
+import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
 
 /** Result shape required for AllDebrid (magnet/torrent); caller ensures these exist. */
 type AllDebridSearchResult = SearchResultWithAddon & {
@@ -11,19 +12,6 @@ type AllDebridSearchResult = SearchResultWithAddon & {
   name: string;
   filename?: string;
 };
-
-/**
- * Sanitizes a path segment (e.g. result.name or result.filename) to prevent path traversal
- * and invalid characters. Returns a safe basename-like segment.
- */
-function sanitizePathSegment(segment: string | undefined | null): string {
-  if (segment == null || segment === '') return 'download';
-  // Take last path component and strip path separators and ..
-  const normalized = segment.replace(/[/\\]+/g, '/').replace(/\.\./g, '');
-  const parts = normalized.split('/').filter(Boolean);
-  const last = parts[parts.length - 1] ?? 'download';
-  return last.replace(/[\0<>:"|?*]/g, '_').substring(0, 255) || 'download';
-}
 
 function urlBasename(link: string): string {
   const raw = link.split('/').pop()?.split('?')[0] ?? 'download';

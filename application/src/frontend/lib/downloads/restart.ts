@@ -7,6 +7,7 @@ import {
   getDownloadItem,
   updateDownloadStatus,
 } from '@/frontend/lib/downloads/lifecycle';
+import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
 
 interface PausedDownloadState {
   id: string;
@@ -36,6 +37,7 @@ async function restartDirectDownload(
 
   const downloadFiles =
     download.downloadType === 'direct' ? download.files : undefined;
+  const safeDownloadName = sanitizePathSegment(download.name);
   if (downloadFiles && downloadFiles.length > 0) {
     // Multi-part download
     files = downloadFiles.map(
@@ -45,7 +47,12 @@ async function restartDirectDownload(
         headers?: Record<string, string>;
       }) => ({
         link: file.downloadURL,
-        path: getDownloadPath() + '/' + download.name + '/' + file.name,
+        path:
+          getDownloadPath() +
+          '/' +
+          safeDownloadName +
+          '/' +
+          sanitizePathSegment(file.name),
         headers: file.headers,
       })
     );
@@ -92,7 +99,11 @@ async function restartDirectDownload(
         urlFilename ||
         'download';
       targetPath =
-        getDownloadPath() + '/' + download.name + '/' + chosenFilename;
+        getDownloadPath() +
+        '/' +
+        safeDownloadName +
+        '/' +
+        sanitizePathSegment(chosenFilename);
     }
     files = [
       {
@@ -149,11 +160,14 @@ async function restartTorrentDownload(
         filename = download.name || 'torrent_download';
       }
     }
-    // Sanitize filename to remove invalid characters and limit length
-    filename = filename.replace(/[<>:"/\\|?*]/g, '_').substring(0, 100);
   }
 
-  const path = getDownloadPath() + '/' + download.name + '/' + filename;
+  const path =
+    getDownloadPath() +
+    '/' +
+    sanitizePathSegment(download.name) +
+    '/' +
+    sanitizePathSegment(filename);
 
   console.log('Restarting torrent download:', effectiveUrl, 'to path:', path);
 

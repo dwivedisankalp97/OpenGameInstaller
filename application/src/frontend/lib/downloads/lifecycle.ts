@@ -68,12 +68,6 @@ export async function startDownload(
     }
   }
 
-  // Replace special characters (e.g. ampersand, colon, or any character Windows doesn't support) with a dash
-  const sanitizedResult = {
-    ...result,
-    name: result.name.replace(/[\\/:*?"<>|]/g, '-'),
-  };
-
   // Service-based architecture: find and delegate to the appropriate service
   const svc = ALL_SERVICES.find((s) => s.types.includes(downloadHandler));
   console.log('Service:', svc);
@@ -92,7 +86,7 @@ export async function startDownload(
 
   try {
     await svc.startDownload(
-      sanitizedResult,
+      result,
       appID,
       event,
       resolvedButton ?? undefined

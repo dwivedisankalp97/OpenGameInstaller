@@ -3,6 +3,7 @@ import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 import { currentDownloads } from '@/frontend/store';
 import { getDownloadPath } from '@/frontend/lib/core/fs';
 import { listenUntilDownloadReady } from '@/frontend/lib/downloads/events';
+import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
 
 /**
  * Handles standard magnet and torrent downloads via the configured torrent
@@ -28,7 +29,8 @@ export class TorrentService extends BaseService {
       throw new Error(`Addon did not provide a ${result.downloadType} file.`);
     }
 
-    const downloadPath = getDownloadPath() + '/' + result.name + '/';
+    const safeName = sanitizePathSegment(result.name);
+    const downloadPath = getDownloadPath() + '/' + safeName + '/';
 
     if (resolvedButton) {
       resolvedButton.textContent = 'Downloading...';
@@ -57,7 +59,7 @@ export class TorrentService extends BaseService {
               ...result,
               id,
               status: updatedState[id]?.error ? 'error' : 'downloading',
-              downloadPath: getDownloadPath() + '/' + result.name + '/',
+              downloadPath,
               downloadSpeed: 0,
               files: [],
               progress: 0,
@@ -85,7 +87,7 @@ export class TorrentService extends BaseService {
               ...result,
               id,
               status: updatedState[id]?.error ? 'error' : 'downloading',
-              downloadPath: getDownloadPath() + '/' + result.name + '/',
+              downloadPath,
               downloadSpeed: 0,
               files: [],
               progress: 0,
