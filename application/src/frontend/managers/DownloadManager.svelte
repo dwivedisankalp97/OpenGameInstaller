@@ -21,6 +21,7 @@
   import { saveFailedSetup } from '@/frontend/lib/recovery/failedSetups';
   import { runSetupApp, runSetupAppUpdate } from '@/frontend/lib/setup/setup';
   import { getApp } from '@/frontend/lib/core/library';
+  import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
   import type { LibraryInfo } from '@ogi-sdk/connect';
   function isCustomEvent(event: Event): event is CustomEvent {
     return event instanceof CustomEvent;
@@ -219,6 +220,7 @@
         'Extracting downloaded RAR file...',
       ]);
 
+      let extractionError = 'Failed to extract RAR file';
       const attemptUnrar = async () => {
         try {
           const outputBase = dirname(rarArchivePath);
@@ -231,7 +233,11 @@
           downloadedItem.downloadPath = extractedDir;
           return true;
         } catch (error) {
-          console.log('Failed to extract RAR file');
+          extractionError = normalizeErrorMessage(
+            error,
+            'Failed to extract RAR file'
+          );
+          console.error('Failed to extract RAR file:', error);
           return false;
         }
       };
@@ -248,10 +254,14 @@
         createNotification({
           id: Math.random().toString(36).substring(2, 9),
           type: 'error',
-          message: 'Failed to extract RAR file',
+          message: extractionError,
         });
 
         await revertOldFiles();
+        updateDownloadStatus(downloadedItem.id, {
+          status: 'error',
+          error: extractionError,
+        });
 
         // add a failed setup
         saveFailedSetup({
@@ -278,7 +288,7 @@
                 }
               : { for: 'game' as const }),
           },
-          error: 'Failed to extract RAR file',
+          error: extractionError,
           should: 'call-unrar',
         });
         return;
@@ -308,6 +318,7 @@
       // Preserve the original ZIP file path before we mutate downloadPath
       const originalZipFilePath = downloadedItem.downloadPath;
 
+      let extractionError = 'Failed to extract ZIP file';
       const attemptUnzip = async () => {
         try {
           const output = await unzipAndReturnOutputDir({
@@ -321,6 +332,10 @@
           console.log('Newly calculated outputDir: ', outputDir);
           return true;
         } catch (error) {
+          extractionError = normalizeErrorMessage(
+            error,
+            'Failed to extract ZIP file'
+          );
           console.error('Failed to process ZIP file: ', error);
           return false;
         }
@@ -334,6 +349,10 @@
           if (success) break; // if successful, break the loop
           await new Promise((resolve) => setTimeout(resolve, 1000)); // wait 1 second before retrying
         } catch (error) {
+          extractionError = normalizeErrorMessage(
+            error,
+            'Failed to extract ZIP file'
+          );
           console.log('Failed to extract ZIP file');
           console.error('Failed to process ZIP file: ', error);
         }
@@ -343,12 +362,12 @@
         createNotification({
           id: Math.random().toString(36).substring(2, 9),
           type: 'error',
-          message: 'Failed to extract ZIP file',
+          message: extractionError,
         });
         await revertOldFiles();
         updateDownloadStatus(downloadedItem.id, {
           status: 'error',
-          error: 'Failed to extract ZIP file',
+          error: extractionError,
         });
         saveFailedSetup({
           downloadInfo: downloadedItem,
@@ -374,11 +393,11 @@
                 }
               : { for: 'game' as const }),
           },
-          error: 'Failed to process ZIP file',
+          error: extractionError,
           should: 'call-unzip',
         });
         processingDownloadCompletions.delete(downloadID);
-        throw new Error('Failed to extract ZIP file');
+        throw new Error(extractionError);
       }
 
       // deletion handled in unzip helper
@@ -537,17 +556,21 @@
 
   function handleDownloadError(event: Event) {
     if (!isCustomEvent(event)) return;
+    const errorMessage = normalizeErrorMessage(
+      event.detail.error,
+      'Download failed'
+    );
     updateDownloadStatus(event.detail.id, {
       status: 'error',
-      error: event.detail.error,
+      error: errorMessage,
       queuePosition: undefined,
     });
 
-    if (event.detail.error) {
+    if (errorMessage) {
       createNotification({
         id: Math.random().toString(36).substring(2, 9),
         type: 'error',
-        message: event.detail.error,
+        message: errorMessage,
       });
     }
   }

@@ -13,6 +13,7 @@ import type {
   SetupEventResponse,
 } from '@ogi-sdk/connect';
 import { addonServer } from '@/frontend/lib/core/ipc';
+import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
 import { updatesManager } from '@/frontend/states.svelte';
 import { getApp } from '@/frontend/lib/core/library';
 
@@ -69,24 +70,10 @@ export function handleSetupError(
 ) {
   console.error('Error setting up app: ', error);
 
-  // Normalize error to a safe string
-  let errorMessage: string;
-  if (error?.message) {
-    errorMessage = String(error.message);
-  } else if (error !== null && error !== undefined) {
-    const stringified = String(error);
-    if (stringified === '[object Object]') {
-      try {
-        errorMessage = JSON.stringify(error);
-      } catch {
-        errorMessage = 'The addon had crashed while setting up.';
-      }
-    } else {
-      errorMessage = stringified;
-    }
-  } else {
-    errorMessage = 'The addon had crashed while setting up.';
-  }
+  const errorMessage = normalizeErrorMessage(
+    error,
+    'The addon had crashed while setting up.'
+  );
 
   createNotification({
     id: Math.random().toString(36).substring(2, 9),
@@ -96,7 +83,7 @@ export function handleSetupError(
 
   updateDownloadStatus(downloadedItem.id, {
     status: 'error',
-    error: error?.message || error,
+    error: errorMessage,
   });
 
   // Mark setup log as inactive
@@ -137,7 +124,7 @@ export function handleSetupError(
   saveFailedSetup({
     downloadInfo: downloadedItem,
     setupData,
-    error: error?.message || error,
+    error: errorMessage,
     should: 'call-addon',
   });
 }

@@ -6,6 +6,10 @@ import { sendIPCMessage } from '@/electron/main.js';
 import * as fsAsync from 'fs/promises';
 import { extraction } from 'ogi-addon';
 
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function isAppRelativePath(pathInput: string): boolean {
   return pathInput.startsWith('./') || pathInput.startsWith('.\\');
 }
@@ -279,9 +283,15 @@ export default function handler() {
         }
 
         return outputDir;
-      } catch (err) {
-        console.error(err);
-        return null;
+      } catch (error) {
+        console.error(error);
+        if (arg.downloadId) {
+          sendIPCMessage('setup:log', {
+            id: arg.downloadId,
+            log: [`ZIP extraction failed: ${getErrorMessage(error)}`],
+          });
+        }
+        throw error;
       }
     }
   );
