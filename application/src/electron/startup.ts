@@ -17,6 +17,10 @@ import { app, BrowserWindow } from 'electron';
 import { sendNotification } from '@/electron/main.js';
 import semver from 'semver';
 import { Addon } from '@/electron/manager/manager.addon.js';
+import {
+  getAddonInstallName,
+  resolveAddonPath,
+} from '@/electron/manager/manager.addon-paths.js';
 
 const UMU_RELEASES_URL =
   'https://api.github.com/repos/Open-Wine-Components/umu-launcher/releases/latest';
@@ -617,14 +621,8 @@ export async function reinstallAddonDependencies(
     let current = 0;
     for (const addon of addons) {
       current++;
-      let addonPath = '';
-      let addonName = addon.split(/\/|\\/).pop() ?? 'unknown';
-
-      if (addon.startsWith('local:')) {
-        addonPath = addon.split('local:')[1];
-      } else {
-        addonPath = join(__dirname, 'addons', addonName);
-      }
+      const addonName = getAddonInstallName(addon);
+      const addonPath = resolveAddonPath(addon);
 
       if (!fs.existsSync(addonPath)) {
         console.log(
@@ -759,13 +757,8 @@ export async function checkForAddonUpdates(
   const addons = generalConfig.addons as string[];
   const promises: Promise<void>[] = [];
   for (const addon of addons) {
-    let addonPath = '';
-    const addonName = addon.split(/\/|\\/).pop()!!;
-    if (addon.startsWith('local:')) {
-      addonPath = addon.split('local:')[1];
-    } else {
-      addonPath = join(__dirname, 'addons', addonName);
-    }
+    const addonName = getAddonInstallName(addon);
+    const addonPath = resolveAddonPath(addon);
 
     if (!fs.existsSync(addonPath + '/.git')) {
       console.log(`Addon ${addonName} is not a git repository`);

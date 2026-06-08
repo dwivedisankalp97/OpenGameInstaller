@@ -3,6 +3,11 @@ import fs from 'fs';
 import { join } from 'path';
 import { exec, spawn } from 'child_process';
 import { Addon } from '@/electron/manager/manager.addon.js';
+import {
+  getAddonInstallName,
+  isLocalAddonSource,
+  resolveAddonPath,
+} from '@/electron/manager/manager.addon-paths.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
 import {
   addonServer,
@@ -27,12 +32,7 @@ export async function startAddons(): Promise<void> {
   const addons = generalConfig.addons as string[];
   let promises: Promise<AddonConnection | undefined>[] = [];
   for (const addon of addons) {
-    let addonPath = '';
-    if (addon.startsWith('local:')) {
-      addonPath = addon.split('local:')[1];
-    } else {
-      addonPath = join(__dirname, 'addons', addon.split(/\/|\\/).pop()!!);
-    }
+    const addonPath = resolveAddonPath(addon);
 
     if (!fs.existsSync(addonPath)) {
       console.error(`Addon ${addonPath} does not exist`);
@@ -139,12 +139,9 @@ export default function AddonManagerHandler(mainWindow: BrowserWindow) {
     }
 
     for (const addon of addons) {
-      const addonName = addon.split(/\/|\\/).pop()!!;
-      const isLocal = addon.startsWith('local:');
-      let addonPath = join(__dirname, `addons/${addonName}`);
-      if (addon.startsWith('local:')) {
-        addonPath = addon.split('local:')[1];
-      }
+      const addonName = getAddonInstallName(addon);
+      const isLocal = isLocalAddonSource(addon);
+      const addonPath = resolveAddonPath(addon);
 
       if (!isLocal && !fs.existsSync(join(addonPath, 'addon.json'))) {
         // Validate git URL/SSH pattern before cloning
@@ -306,12 +303,7 @@ export default function AddonManagerHandler(mainWindow: BrowserWindow) {
     const updatePromises: Promise<void>[] = [];
 
     for (const addon of addons) {
-      let addonPath = '';
-      if (addon.startsWith('local:')) {
-        addonPath = addon.split('local:')[1];
-      } else {
-        addonPath = join(__dirname, 'addons', addon.split(/\/|\\/).pop()!!);
-      }
+      const addonPath = resolveAddonPath(addon);
       if (!fs.existsSync(join(addonPath, '.git'))) {
         console.log(`Addon ${addon} is not a git repository`);
         // Treat skipped non-.git addons as resolved
