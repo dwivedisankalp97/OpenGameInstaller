@@ -1,8 +1,5 @@
 import { getEffectiveOnlineState } from '@/electron/lib/online.js';
-import {
-  checkIfInstallerUpdateAvailable,
-  type UpdaterCallbacks,
-} from '@/electron/updater.js';
+import type { UpdaterCallbacks } from '@/electron/updater.js';
 import { downloadLatestUmu } from '@/electron/startup.js';
 
 export type SystemUpdateResult = {
@@ -63,25 +60,6 @@ export class SystemUpdateManager {
   }
 }
 
-export class SetupAppImageUpdater implements SystemUpdater {
-  id = 'setup-appimage';
-  label = 'installer';
-
-  shouldRun(): boolean {
-    return true;
-  }
-
-  async update(callbacks: UpdaterCallbacks): Promise<SystemUpdateResult> {
-    const result = await checkIfInstallerUpdateAvailable(callbacks);
-    return {
-      id: this.id,
-      success: result.success,
-      updated: result.updated,
-      error: result.error,
-    };
-  }
-}
-
 export class UmuLauncherUpdater implements SystemUpdater {
   id = 'umu-launcher';
   label = 'UMU launcher';
@@ -102,8 +80,5 @@ export class UmuLauncherUpdater implements SystemUpdater {
 }
 
 export function createDefaultSystemUpdateManager(): SystemUpdateManager {
-  return new SystemUpdateManager([
-    new SetupAppImageUpdater(),
-    new UmuLauncherUpdater(),
-  ]);
+  return new SystemUpdateManager([new UmuLauncherUpdater()]);
 }

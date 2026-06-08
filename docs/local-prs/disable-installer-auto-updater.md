@@ -1,0 +1,23 @@
+# disable-installer-auto-updater
+
+- Branch: `codex/disable-installer-auto-updater`
+- Priority: `P1`
+- Type: Installer safety
+- Problem: The packaged app registered the installer updater at startup, so a local Windows installer could check GitHub releases and replace itself with a different upstream build.
+- Why chosen: Local installer builds should stay on the local integration branch the user asked to package. Auto-updating away from that build is surprising and risky during manual validation.
+- Implementation:
+  - Removed the installer/setup updater from the default system update manager.
+  - Kept the Linux-only UMU launcher updater in the system update path.
+  - Updated startup splash text so Windows no longer presents this as an installer update check.
+- Files changed:
+  - `application/src/electron/system-updater.ts`
+  - `application/src/electron/startup-runner.ts`
+- Verification:
+  - `bun run --cwd application typecheck` passed with 0 errors and the existing 353 Svelte warnings.
+  - `bun run --cwd application build` passed with existing Svelte warnings.
+- Push status:
+  - Pending.
+- Risks:
+  - Low. This disables the app/installer updater path while preserving existing non-app system updater infrastructure.
+- Follow-ups:
+  - If app auto-updates are wanted later, add an explicit user-facing update flow instead of running it during startup.
