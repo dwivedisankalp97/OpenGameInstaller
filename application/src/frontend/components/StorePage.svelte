@@ -8,6 +8,7 @@
     isAddonEventAvailable,
     runTask,
     startDownload,
+    withTimeout,
     type SearchResultWithAddon,
   } from '@/frontend/utils';
   import {
@@ -43,6 +44,7 @@
   let queryingSources = $state(false);
   let selectedResult: SearchResultWithAddon | undefined = $state();
   let isOnline = $state(true);
+  const ADDON_SEARCH_TIMEOUT_MS = 30_000;
   function queuePositionLabel(position?: number) {
     if (!position || position <= 1) return '';
     return position >= 999 ? 'Waiting in queue' : `Queue position: ${position}`;
@@ -279,11 +281,15 @@
       }
 
       searchPromises.push(
-        (addonServer.addon(addon.id).search({
-          appID: appID,
-          storefront: storefront,
-          for: alreadyOwns ? 'task' : 'game',
-        }) as Promise<SearchResult[]>)
+        withTimeout(
+          addonServer.addon(addon.id).search({
+            appID: appID,
+            storefront: storefront,
+            for: alreadyOwns ? 'task' : 'game',
+          }) as Promise<SearchResult[]>,
+          ADDON_SEARCH_TIMEOUT_MS,
+          `${addon.name} source search`
+        )
           .then((searchResults = []) => {
             const mappedResults = searchResults.map((result: SearchResult) => {
               return {
