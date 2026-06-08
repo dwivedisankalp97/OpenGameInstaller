@@ -4,6 +4,7 @@ import {
   redistributableInstalls,
   type DownloadStatusAndInfo,
 } from '@/frontend/store';
+import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
 import { get } from 'svelte/store';
 import {
   getDownloadItem,
@@ -128,12 +129,14 @@ export async function pauseDownload(downloadId: string): Promise<boolean> {
     updateDownloadStatus(downloadId, { status: 'paused' });
 
     let pauseResult = false;
+    let pauseError: unknown;
     if (download.downloadType === 'direct' || download.usedDebridService) {
       try {
         await window.electronAPI.ddl.pauseDownload(downloadId);
         pauseResult = true;
       } catch (error) {
         console.error('Failed to pause direct download:', error);
+        pauseError = error;
         pauseResult = false;
       }
     } else if (
@@ -145,6 +148,7 @@ export async function pauseDownload(downloadId: string): Promise<boolean> {
         pauseResult = true;
       } catch (error) {
         console.error('Failed to pause torrent download:', error);
+        pauseError = error;
         pauseResult = false;
       }
     }
@@ -159,14 +163,27 @@ export async function pauseDownload(downloadId: string): Promise<boolean> {
     } else {
       pausedDownloadStates.delete(downloadId);
       updateDownloadStatus(downloadId, { status: 'downloading' });
+      const errorMessage = normalizeErrorMessage(
+        pauseError,
+        'Failed to pause download'
+      );
+      createNotification({
+        id: Math.random().toString(36).substring(2, 9),
+        type: 'error',
+        message: `${errorMessage}: ${download.name}`,
+      });
       return false;
     }
   } catch (error) {
     console.error('Error pausing download:', error);
+    const errorMessage = normalizeErrorMessage(
+      error,
+      'Failed to pause download'
+    );
     createNotification({
       id: Math.random().toString(36).substring(2, 9),
       type: 'error',
-      message: 'Failed to pause download',
+      message: errorMessage,
     });
     return false;
   }
@@ -301,18 +318,20 @@ export async function resumeDownload(downloadId: string): Promise<boolean> {
     }
   } catch (error) {
     console.error('Error resuming download:', error);
+    const errorMessage = normalizeErrorMessage(
+      error,
+      'Failed to resume download'
+    );
 
     updateDownloadStatus(downloadId, {
       status: 'error',
-      error:
-        error instanceof Error ? error.message : 'Failed to resume download',
+      error: errorMessage,
     });
 
     createNotification({
       id: Math.random().toString(36).substring(2, 9),
       type: 'error',
-      message:
-        error instanceof Error ? error.message : 'Failed to resume download',
+      message: errorMessage,
     });
     return false;
   } finally {
@@ -359,10 +378,14 @@ export function cancelPausedDownload(downloadId: string) {
     });
   } catch (error) {
     console.error('Error cancelling paused download:', error);
+    const errorMessage = normalizeErrorMessage(
+      error,
+      'Failed to cancel download'
+    );
     createNotification({
       id: Math.random().toString(36).substring(2, 9),
       type: 'error',
-      message: 'Failed to cancel download',
+      message: errorMessage,
     });
   }
 }
