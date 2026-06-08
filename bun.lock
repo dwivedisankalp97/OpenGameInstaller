@@ -5,7 +5,7 @@
     "": {
       "name": "ogi-monorepo",
       "devDependencies": {
-        "electron": "^40.1.0",
+        "electron": "40.10.2",
         "prettier": "^3.6.2",
         "prettier-plugin-svelte": "^3.4.0",
         "typescript": "^5.9.3",
@@ -13,7 +13,7 @@
     },
     "application": {
       "name": "opengameinstaller-gui",
-      "version": "4.0.0",
+      "version": "4.0.2",
       "dependencies": {
         "@ctrl/qbittorrent": "^9.11.0",
         "@ogi-sdk/addon-server": "workspace:*",
@@ -49,7 +49,7 @@
         "@types/webtorrent": "^0.110.1",
         "concurrently": "^7.6.0",
         "debug": "^4.4.3",
-        "electron": "^40.1.0",
+        "electron": "40.10.2",
         "electron-builder": "^23.6.0",
         "electron-vite": "^5.0.0",
         "nodemon": "^3.1.11",
@@ -139,7 +139,7 @@
     },
     "packages/executor": {
       "name": "@ogi-sdk/executor",
-      "version": "1.0.1",
+      "version": "1.2.2",
       "dependencies": {
         "string-argv": "^0.3.2",
         "zod": "^4.4.2",
