@@ -159,8 +159,8 @@ export async function runStartupTasks(
       }
     }
 
-    // Dedicated online system update task (installer/setup, UMU, and future system updaters)
-    updateSplashStatus('Checking for system updates...');
+    // Dedicated online system update task (UMU and future non-app updaters).
+    updateSplashStatus('Checking system components...');
     const updaterCallbacks: UpdaterCallbacks = {
       onStatus: (text: string, subtext?: string) => {
         updateSplashStatus(text, subtext);
