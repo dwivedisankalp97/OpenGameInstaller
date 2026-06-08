@@ -16,6 +16,7 @@
     addonServer,
     isAddonEventAvailable,
     reconnectClientSdk,
+    withTimeout,
     type ConfigTemplateAndInfo,
   } from '@/frontend/utils';
   import Notifications from '@/frontend/managers/NotificationManager.svelte';
@@ -71,6 +72,7 @@
   let addonsReady = $state(false);
   let searchCapabilityRefreshAttempted = $state(false);
   let addonRefreshPromise: Promise<ConfigTemplateAndInfo[]> | null = null;
+  const ADDON_SEARCH_TIMEOUT_MS = 30_000;
 
   let recentlyLaunchedApps: LibraryInfo[] = $state([]);
 
@@ -247,10 +249,12 @@
       let promises: Promise<void>[] = [];
       for (const addon of searchAddons) {
         promises.push(
-          (
+          withTimeout(
             addonServer.addon(addon.id).librarySearch(query) as Promise<
               BasicLibraryInfo[]
-            >
+            >,
+            ADDON_SEARCH_TIMEOUT_MS,
+            `${addon.name} library search`
           )
             .then((response: BasicLibraryInfo[] = []) => {
               // Check if search was cancelled

@@ -25,6 +25,7 @@
     isAddonEventAvailable,
     runLaunchAppAddons,
     runTask,
+    withTimeout,
   } from '@/frontend/utils';
   import AddonPicture from '@/frontend/components/AddonPicture.svelte';
   import { updatesManager, appUpdates } from '@/frontend/states.svelte';
@@ -311,6 +312,7 @@
   );
   let addonsMap: Map<string, { id: string; name: string }> = $state(new Map());
   let collapsedAddons: Set<string> = $state(new Set());
+  const ADDON_SEARCH_TIMEOUT_MS = 30_000;
 
   function toggleAddonCollapse(addonId: string) {
     if (collapsedAddons.has(addonId)) {
@@ -353,25 +355,30 @@
     );
 
     if (addonsWithStorefront.length === 0) return;
+    const searchPromises: Promise<void>[] = [];
     for (const addon of addonsWithStorefront) {
       searchingAddons[addon.id] = undefined;
-      (addonServer.addon(addon.id).search({
-        appID: libraryInfo.appID,
-        storefront: libraryInfo.storefront,
-        for: 'task',
-      }) as Promise<SearchResult[]>)
-        .then((tasks) => {
-          console.log('tasks', tasks);
-          searchingAddons[addon.id] = tasks;
-        })
-        .catch((ex) => {
-          console.error(ex);
-          searchingAddons[addon.id] = [];
-        });
+      searchPromises.push(
+        withTimeout(
+          addonServer.addon(addon.id).search({
+            appID: libraryInfo.appID,
+            storefront: libraryInfo.storefront,
+            for: 'task',
+          }) as Promise<SearchResult[]>,
+          ADDON_SEARCH_TIMEOUT_MS,
+          `${addon.name} task search`
+        )
+          .then((tasks) => {
+            console.log('tasks', tasks);
+            searchingAddons[addon.id] = tasks;
+          })
+          .catch((ex) => {
+            console.error(ex);
+            searchingAddons[addon.id] = [];
+          })
+      );
     }
-    await Promise.allSettled(
-      Object.values(searchingAddons).map((task) => task)
-    );
+    await Promise.allSettled(searchPromises);
   });
 
   function handleRunTask(task: SearchResult, addonID: string) {

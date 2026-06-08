@@ -6,6 +6,7 @@
     findAddonsSupportingStorefront,
     isAddonEventAvailable,
     startDownload,
+    withTimeout,
     type SearchResultWithAddon,
   } from '@/frontend/utils';
   import { createNotification } from '@/frontend/store';
@@ -34,6 +35,7 @@
   let loadingAddons: Set<string> = $state(new Set());
   let emptyAddons: Set<string> = $state(new Set());
   let collapsedAddons: Set<string> = $state(new Set());
+  const ADDON_SEARCH_TIMEOUT_MS = 30_000;
 
   onMount(async () => {
     const isOnline = await window.electronAPI.app.isOnline();
@@ -150,13 +152,15 @@
       }
 
       searchPromises.push(
-        (
+        withTimeout(
           addonServer.addon(addon.id).search({
             for: 'update',
             appID,
             storefront,
             libraryInfo: JSON.parse(JSON.stringify(libraryInfo)),
-          }) as Promise<SearchResult[]>
+          }) as Promise<SearchResult[]>,
+          ADDON_SEARCH_TIMEOUT_MS,
+          `${addon.name} update search`
         )
           .then((searchResults = []) => {
             const mappedResults = searchResults.map((result: SearchResult) => {
