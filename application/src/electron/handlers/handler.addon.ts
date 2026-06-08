@@ -44,18 +44,22 @@ export async function startAddons(): Promise<void> {
       continue;
     }
 
-    if (!fs.existsSync(join(addonPath, 'installation.log'))) {
-      console.log(`Addon ${addonPath} has not been installed yet.`);
-      continue;
-    }
-
-    console.log(`Starting addon ${addonPath}`);
     promises.push(
       (async () => {
         const instance = await Addon.load(addonPath);
         if (!instance) {
           return undefined;
         }
+        if (!(await instance.ensureInstalled())) {
+          sendNotification({
+            message: `An error occurred when setting up ${addonPath.split(/[/\\]/).pop()}`,
+            id: Math.random().toString(36).substring(7),
+            type: 'error',
+          });
+          return undefined;
+        }
+
+        console.log(`Starting addon ${addonPath}`);
         return instance.startRegistered(addon);
       })()
     );
@@ -141,15 +145,6 @@ export default function AddonManagerHandler(mainWindow: BrowserWindow) {
       if (addon.startsWith('local:')) {
         addonPath = addon.split('local:')[1];
       }
-      if (fs.existsSync(join(addonPath, 'installation.log'))) {
-        console.log(`Addon ${addonName} already installed and setup.`);
-        sendNotification({
-          message: `Addon ${addonName} already installed and setup.`,
-          id: Math.random().toString(36).substring(7),
-          type: 'info',
-        });
-        continue;
-      }
 
       if (!isLocal && !fs.existsSync(join(addonPath, 'addon.json'))) {
         // Validate git URL/SSH pattern before cloning
@@ -209,7 +204,28 @@ export default function AddonManagerHandler(mainWindow: BrowserWindow) {
       }
 
       const instance = await Addon.load(addonPath);
-      const hasAddonBeenSetup = instance ? await instance.install() : false;
+      if (!instance) {
+        sendNotification({
+          message: `An error occurred when loading ${addonName}`,
+          id: Math.random().toString(36).substring(7),
+          type: 'error',
+        });
+        continue;
+      }
+
+      if (!(await instance.needsSetupRepair())) {
+        console.log(`Addon ${addonName} already installed and setup.`);
+        sendNotification({
+          message: `Addon ${addonName} already installed and setup.`,
+          id: Math.random().toString(36).substring(7),
+          type: 'info',
+        });
+        continue;
+      }
+
+      const hasAddonBeenSetup = await instance.install({
+        cleanDependencies: fs.existsSync(join(addonPath, 'installation.log')),
+      });
       if (!hasAddonBeenSetup) {
         sendNotification({
           message: `An error occurred when setting up ${addonName}`,
@@ -327,33 +343,46 @@ export default function AddonManagerHandler(mainWindow: BrowserWindow) {
               stdout.includes('Already up to date.') ||
               stdout.includes('Already up-to-date.');
 
-            if (isAlreadyUpToDate && fs.existsSync(installationLog)) {
-              sendNotification({
-                message: `Addon ${addon} is already up to date.`,
-                id: Math.random().toString(36).substring(7),
-                type: 'info',
-              });
-              mainWindow!!.webContents.send('addon:updated', addon);
-              resolve();
-              return;
-            }
-
-            if (isAlreadyUpToDate) {
-              console.log(
-                `Addon ${addon} is already up to date, but installation.log is missing. Running setup.`
-              );
-            } else if (fs.existsSync(installationLog)) {
-              // get rid of the installation log because not up-to-date
-              fs.unlinkSync(installationLog);
-            }
-
             void Addon.load(addonPath).then(async (instance) => {
               if (!instance) {
                 reject(new Error(`Failed to load addon ${addon}`));
                 return;
               }
+
+              const needsSetupRepair = await instance.needsSetupRepair();
+
+              if (
+                isAlreadyUpToDate &&
+                fs.existsSync(installationLog) &&
+                !needsSetupRepair
+              ) {
+                sendNotification({
+                  message: `Addon ${addon} is already up to date.`,
+                  id: Math.random().toString(36).substring(7),
+                  type: 'info',
+                });
+                mainWindow!!.webContents.send('addon:updated', addon);
+                resolve();
+                return;
+              }
+
+              if (isAlreadyUpToDate && needsSetupRepair) {
+                console.log(
+                  `Addon ${addon} is already up to date, but setup health check failed. Running setup repair.`
+                );
+              } else if (isAlreadyUpToDate) {
+                console.log(
+                  `Addon ${addon} is already up to date, but installation.log is missing. Running setup.`
+                );
+              } else if (fs.existsSync(installationLog)) {
+                // get rid of the installation log because not up-to-date
+                fs.unlinkSync(installationLog);
+              }
+
               try {
-                const success = await instance.install();
+                const success = await instance.install({
+                  cleanDependencies: needsSetupRepair || !isAlreadyUpToDate,
+                });
                 if (!success || !fs.existsSync(installationLog)) {
                   sendNotification({
                     message: `An error occurred when setting up ${addon}`,

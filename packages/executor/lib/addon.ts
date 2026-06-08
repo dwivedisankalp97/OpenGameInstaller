@@ -55,12 +55,33 @@ export class Addon {
   }
 
   public static intoExecutor(fullCommand: string): string {
+    fullCommand = this.withWindowsBunInstallDefaults(fullCommand);
     // turn any 'bun' from the line command into the full path to bun
     fullCommand = fullCommand.replace(
       /^(\.?[\\/]?bun(?:.exe)?)\b/,
       `"${this.getBunPath()}"`
     );
     return fullCommand;
+  }
+
+  private static withWindowsBunInstallDefaults(fullCommand: string): string {
+    if (process.platform !== 'win32') {
+      return fullCommand;
+    }
+
+    const match = fullCommand.match(
+      /^(\s*\.?[\\/]?bun(?:\.exe)?\s+(?:install|i)\b)(.*)$/i
+    );
+    if (!match) {
+      return fullCommand;
+    }
+
+    const rest = match[2] ?? '';
+    if (/(^|\s)--backend(?:=|\s)/.test(rest)) {
+      return fullCommand;
+    }
+
+    return `${match[1]} --backend=copyfile${rest}`;
   }
 
   private static intoPowerShellScript(fullCommand: string): string {
