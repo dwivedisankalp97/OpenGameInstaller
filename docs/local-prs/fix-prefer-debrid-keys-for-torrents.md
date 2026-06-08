@@ -1,0 +1,29 @@
+# fix-prefer-debrid-keys-for-torrents
+
+- Branch: `fix-prefer-debrid-keys-for-torrents`
+- Priority: `P1`
+- Type: Download correctness / safety
+- Problem: Torrent and magnet routing was encoded inline in the download lifecycle, making it easy to accidentally route a selected debrid client through the generic local torrent service if service ordering or handler names changed.
+- Why chosen: Users who select Real-Debrid, AllDebrid, TorBox, or Premiumize should never have those torrent/magnet downloads fall through to local torrenting. Explicit non-debrid choices such as WebTorrent or qBittorrent still take precedence, even if a debrid API key is saved.
+- Implementation:
+  - Extracted torrent/magnet handler resolution into a pure `resolveTorrentDownloadHandler` helper.
+  - Kept selected `webtorrent` and `qbittorrent` routing on the local `torrent`/`magnet` handlers.
+  - Routed selected debrid clients to their debrid-prefixed handlers.
+  - Kept disabled torrenting behavior unchanged.
+  - Added focused Bun coverage for local, debrid, and disabled routing cases.
+- Files changed:
+  - `application/src/frontend/lib/downloads/lifecycle.ts`
+  - `application/src/frontend/lib/downloads/routing.ts`
+  - `application/tests/download-routing.test.ts`
+- Verification:
+  - `bun test application/tests/download-routing.test.ts` passed with 13 tests.
+  - `bun run --cwd application typecheck` passed with 0 errors and existing Svelte warnings.
+  - `bun run --cwd application build` passed with existing Svelte warnings after rerunning outside the sandbox because Windows blocked the initial esbuild spawn with `EPERM`.
+- UI verification:
+  - Not replayed manually; this branch changes download routing logic and adds focused automated coverage rather than changing visible UI.
+- Push status:
+  - Pending.
+- Risks:
+  - Low. The helper preserves existing selected-client behavior and does not infer routing from saved keys alone.
+- Follow-ups:
+  - Consider surfacing the selected torrent/debrid provider more clearly in the download confirmation UI before a download starts.

@@ -7,6 +7,10 @@ import {
 import { get } from 'svelte/store';
 import { getConfigClientOption } from '@/frontend/lib/config/client';
 import { ALL_SERVICES } from '@/frontend/lib/downloads/services';
+import {
+  resolveTorrentDownloadHandler,
+  type TorrentClient,
+} from '@/frontend/lib/downloads/routing';
 import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 
 /**
@@ -34,20 +38,17 @@ export async function startDownload(
     }
   };
 
-  let downloadHandler = result.downloadType;
+  let downloadHandler: string = result.downloadType;
   if (downloadHandler === 'torrent' || downloadHandler === 'magnet') {
     const generalOptions = getConfigClientOption('general') as any;
-    const torrentClient:
-      | 'webtorrent'
-      | 'qbittorrent'
-      | 'real-debrid'
-      | 'all-debrid'
-      | 'torbox'
-      | 'premiumize'
-      | 'disable' =
+    const torrentClient: TorrentClient =
       (generalOptions ? generalOptions.torrentClient : null) ?? 'disable';
+    const resolvedHandler = resolveTorrentDownloadHandler(
+      downloadHandler,
+      torrentClient
+    );
 
-    if (torrentClient === 'disable') {
+    if (!resolvedHandler) {
       createNotification({
         id: Math.random().toString(36).substring(7),
         type: 'error',
@@ -57,15 +58,7 @@ export async function startDownload(
       return;
     }
 
-    if (torrentClient === 'real-debrid') {
-      downloadHandler = 'real-debrid-' + downloadHandler;
-    } else if (torrentClient === 'all-debrid') {
-      downloadHandler = 'all-debrid-' + downloadHandler;
-    } else if (torrentClient === 'torbox') {
-      downloadHandler = 'torbox-' + downloadHandler;
-    } else if (torrentClient === 'premiumize') {
-      downloadHandler = 'premiumize-' + downloadHandler;
-    }
+    downloadHandler = resolvedHandler;
   }
 
   // Service-based architecture: find and delegate to the appropriate service
