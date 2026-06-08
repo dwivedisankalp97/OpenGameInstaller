@@ -1,4 +1,4 @@
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { isAbsolute, join, relative, resolve } from 'path';
 import { quote as shellQuote } from 'shell-quote';
 import {
@@ -22,7 +22,12 @@ import AllDebridHandler from '@/electron/handlers/handler.alldebrid.js';
 import TorrentHandler from '@/electron/handlers/handler.torrent.js';
 import DirectDownloadHandler from '@/electron/handlers/handler.ddl.js';
 import { runLaunchAppHooks } from '@/electron/server/addon-lifecycle.js';
-import { __dirname, isDev } from '@/electron/manager/manager.paths.js';
+import {
+  __dirname,
+  getApplicationRoot,
+  getAppResourcePath,
+  isDev,
+} from '@/electron/manager/manager.paths.js';
 import {
   checkForAddonUpdates,
   convertLibrary,
@@ -201,19 +206,15 @@ async function handleLaunchHooks(
     await runStartupTasks(mainWindow);
 
     // Load the main app with game ID and hook flags
-    const baseUrl = isDev()
-      ? `http://localhost:8080`
-      : `file://${join(app.getAppPath(), 'out', 'renderer', 'index.html')}`;
+    registerMainAppReadyListener(mainWindow);
+    await mainWindow.loadURL(
+      buildRendererUrl({
+        launchGameId: gameId,
+        hookType,
+        noLaunch: true,
+      })
+    );
 
-    // Add flags to indicate this is a hook-only launch
-    const launchUrl = `${baseUrl}?launchGameId=${gameId}&hookType=${hookType}&noLaunch=true`;
-
-    await mainWindow.loadURL(launchUrl);
-
-    mainWindow.once('ready-to-show', () => {
-      mainWindow?.show();
-      onMainAppReady();
-    });
   }
 }
 
@@ -237,23 +238,16 @@ async function launchGameById(gameId: number, wrapperCommand?: string | null) {
 
     // Load the main app with the game ID in the query params
     // The Svelte frontend will detect this and show the GameLaunchOverlay
-    const baseUrl = isDev()
-      ? `http://localhost:8080`
-      : `file://${join(app.getAppPath(), 'out', 'renderer', 'index.html')}`;
-
     console.log('Direct wrapper command: ' + wrapperCommand);
 
-    const wrapperQuery = wrapperCommand
-      ? `&wrapperCommand=${encodeURIComponent(wrapperCommand)}`
-      : '';
-    const launchUrl = `${baseUrl}?launchGameId=${gameId}${wrapperQuery}`;
+    registerMainAppReadyListener(mainWindow);
+    await mainWindow.loadURL(
+      buildRendererUrl({
+        launchGameId: gameId,
+        wrapperCommand: wrapperCommand ?? undefined,
+      })
+    );
 
-    await mainWindow.loadURL(launchUrl);
-
-    mainWindow.once('ready-to-show', () => {
-      mainWindow?.show();
-      onMainAppReady();
-    });
   }
 }
 
@@ -392,6 +386,36 @@ export function sendAskForInput(
  */
 
 const ogiDebug = () => (process.env.OGI_DEBUG ?? 'false') === 'true';
+const rendererDevUrl = () => process.env.ELECTRON_RENDERER_URL;
+
+function getRendererEntryUrl(): string {
+  const devUrl = rendererDevUrl();
+  if (devUrl) {
+    return devUrl;
+  }
+
+  return pathToFileURL(
+    getAppResourcePath('out', 'renderer', 'index.html')
+  ).toString();
+}
+
+function buildRendererUrl(
+  params: Record<string, string | number | boolean | undefined> = {}
+): string {
+  const url = new URL(getRendererEntryUrl());
+
+  if (!rendererDevUrl()) {
+    url.searchParams.set('secret', addonServer.getSecret());
+  }
+
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) {
+      url.searchParams.set(key, String(value));
+    }
+  }
+
+  return url.toString();
+}
 
 function isPathInside(candidatePath: string, rootPath: string): boolean {
   const relativePath = relative(resolve(rootPath), resolve(candidatePath));
@@ -410,8 +434,16 @@ function isAllowedRendererNavigation(navigationUrl: string): boolean {
     return false;
   }
 
-  if (isDev() && parsedUrl.origin === 'http://localhost:8080') {
-    return true;
+  const devUrl = rendererDevUrl();
+  if (devUrl) {
+    try {
+      if (parsedUrl.origin === new URL(devUrl).origin) {
+        return true;
+      }
+    } catch {
+      console.error('Renderer dev URL is malformed:', devUrl);
+      return false;
+    }
   }
 
   if (parsedUrl.protocol !== 'file:') {
@@ -425,7 +457,7 @@ function isAllowedRendererNavigation(navigationUrl: string): boolean {
     return false;
   }
 
-  const appRoot = app.getAppPath();
+  const appRoot = getApplicationRoot();
   return [join(appRoot, 'public'), join(appRoot, 'out', 'renderer')].some(
     (allowedRoot) => isPathInside(targetPath, allowedRoot)
   );
@@ -557,6 +589,20 @@ async function onMainAppReady() {
   });
 }
 
+function registerMainAppReadyListener(win: BrowserWindow) {
+  let handled = false;
+  const handleReady = () => {
+    if (handled) {
+      return;
+    }
+    handled = true;
+    void onMainAppReady();
+  };
+
+  win.once('ready-to-show', handleReady);
+  win.webContents.once('did-finish-load', handleReady);
+}
+
 /**
  * Creates the main BrowserWindow, loads splash first, then caller loads the app and registers onMainAppReady.
  * Single-window flow so Steam Deck / Game Mode keeps focus on the same window.
@@ -572,13 +618,13 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
       contextIsolation: true,
       sandbox: false,
       devTools: ogiDebug() || isDev(),
-      preload: join(app.getAppPath(), 'out/preload/index.mjs'),
+      preload: getAppResourcePath('out', 'preload', 'index.mjs'),
     },
     title: 'OpenGameInstaller',
     fullscreen: gameLaunchMode,
     fullscreenable: gameLaunchMode,
     resizable: gameLaunchMode,
-    icon: join(app.getAppPath(), 'public/favicon.ico'),
+    icon: getAppResourcePath('public', 'favicon.ico'),
     autoHideMenuBar: true,
     show: false,
   });
@@ -610,12 +656,11 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
   app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling');
 
   // Load splash first so there is only one window (fixes Steam Deck Game Mode black screen)
-  mainWindow.loadURL(
-    'file://' +
-      join(app.getAppPath(), 'public', 'splash.html') +
-      '?secret=' +
-      addonServer.getSecret()
+  const splashUrl = new URL(
+    pathToFileURL(getAppResourcePath('public', 'splash.html')).toString()
   );
+  splashUrl.searchParams.set('secret', addonServer.getSecret());
+  mainWindow.loadURL(splashUrl.toString());
 
   mainWindow.on('closed', function () {
     mainWindow = null;
@@ -641,18 +686,13 @@ async function startAppFlow(win: BrowserWindow) {
 
   // Load the main app into the same window (replaces splash)
   if (win && !win.isDestroyed()) {
-    if (isDev()) {
-      win.loadURL('http://localhost:8080');
-      console.log('Running in development');
-    } else {
-      win.loadURL(
-        'file://' +
-          join(app.getAppPath(), 'out', 'renderer', 'index.html') +
-          '?secret=' +
-          addonServer.getSecret()
-      );
-    }
-    win.once('ready-to-show', onMainAppReady);
+    registerMainAppReadyListener(win);
+    await win.loadURL(buildRendererUrl());
+    console.log(
+      rendererDevUrl()
+        ? 'Running against renderer dev server'
+        : 'Running against built renderer'
+    );
   }
 }
 

@@ -7,6 +7,23 @@ export function isDev() {
   return !app.isPackaged;
 }
 
+export function getApplicationRoot() {
+  const appPath = app.getAppPath();
+  if (
+    isDev() &&
+    path.basename(appPath) === 'main' &&
+    path.basename(path.dirname(appPath)) === 'out'
+  ) {
+    return path.dirname(path.dirname(appPath));
+  }
+
+  return appPath;
+}
+
+export function getAppResourcePath(...segments: string[]) {
+  return join(getApplicationRoot(), ...segments);
+}
+
 export let __dirname = isDev()
   ? app.getAppPath() + '/development'
   : path.dirname(process.execPath);

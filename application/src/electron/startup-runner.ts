@@ -1,5 +1,5 @@
-import { app, BrowserWindow } from 'electron';
-import { join } from 'path';
+import { BrowserWindow } from 'electron';
+import { pathToFileURL } from 'url';
 import type { UpdaterCallbacks } from '@/electron/updater.js';
 import { createDefaultSystemUpdateManager } from '@/electron/system-updater.js';
 import {
@@ -8,6 +8,7 @@ import {
   reinstallAddonDependencies,
 } from '@/electron/startup.js';
 import { execute as executeMigrations } from '@/electron/migrations.js';
+import { getAppResourcePath } from '@/electron/manager/manager.paths.js';
 
 let splashWindow: BrowserWindow | null = null;
 
@@ -31,10 +32,12 @@ function createSplashWindow(): BrowserWindow {
       contextIsolation: true,
       sandbox: false,
       devTools: false,
-      preload: join(app.getAppPath(), 'out/preload/splash.mjs'),
+      preload: getAppResourcePath('out', 'preload', 'splash.mjs'),
     },
   });
-  splash.loadURL('file://' + join(app.getAppPath(), 'public', 'splash.html'));
+  splash.loadURL(
+    pathToFileURL(getAppResourcePath('public', 'splash.html')).toString()
+  );
   splash.once('ready-to-show', () => {
     splash.show();
   });
