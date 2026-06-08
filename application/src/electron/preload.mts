@@ -63,6 +63,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       console.log('fs:delete called with path:', path);
       return ipcRenderer.invoke('fs:delete', path);
     }),
+    deleteFileAsync: wrap((path: string) => {
+      console.log('fs:delete-file called with path:', path);
+      return ipcRenderer.invoke('fs:delete-file', path);
+    }),
     move: wrap((data: { source: string; destination: string }) => {
       console.log(
         'fs:move called with source:',

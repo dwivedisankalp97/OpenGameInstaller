@@ -31,6 +31,7 @@ interface Window {
       exists: (path: string) => boolean;
       delete: (path: string) => void;
       deleteAsync: (path: string) => Promise<void>;
+      deleteFileAsync: (path: string) => Promise<'success' | unknown>;
       move: (data: {
         source: string;
         destination: string;

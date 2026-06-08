@@ -4,6 +4,7 @@ import {
   type DownloadStatusAndInfo,
   type RedistributableInstall,
 } from '@/frontend/store';
+import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
 import { get } from 'svelte/store';
 
 type PersistableStatus =
@@ -44,6 +45,19 @@ function isPersistableStatus(
 
 function recordPath(id: string) {
   return `${PERSIST_DIR}/${id}.json`;
+}
+
+function isSafePersistedFileName(name: unknown): name is string {
+  return (
+    typeof name === 'string' &&
+    name.trim().length > 0 &&
+    name !== '.' &&
+    name !== '..' &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    !name.includes('\0') &&
+    !name.includes(':')
+  );
 }
 
 function saveRecord(download: DownloadStatusAndInfo, force = false) {
@@ -308,19 +322,37 @@ export async function deleteDownloadedItems(id: string) {
   if (downloadInfo.files && Array.isArray(downloadInfo.files)) {
     // Multi-part download - delete specific files
     for (const file of downloadInfo.files) {
-      if (file.name) {
+      if (isSafePersistedFileName(file.name)) {
         filesToDelete.push(downloadFolder + '/' + file.name);
+      } else if (file.name) {
+        console.warn('Skipping cleanup for unsafe persisted file name:', {
+          downloadId: id,
+          name: file.name,
+        });
       }
     }
-  } else if ('filename' in downloadInfo && downloadInfo.filename) {
+  } else if (
+    'filename' in downloadInfo &&
+    isSafePersistedFileName(downloadInfo.filename)
+  ) {
     // Single file download - delete the specific file
     filesToDelete.push(downloadFolder + '/' + downloadInfo.filename);
+  } else if ('filename' in downloadInfo && downloadInfo.filename) {
+    console.warn('Skipping cleanup for unsafe persisted filename:', {
+      downloadId: id,
+      filename: downloadInfo.filename,
+    });
   }
 
   // Delete only the validated files
   for (const filePath of filesToDelete) {
     try {
-      await window.electronAPI.fs.deleteAsync(filePath);
+      const result = await window.electronAPI.fs.deleteFileAsync(filePath);
+      if (result !== 'success') {
+        throw new Error(
+          normalizeErrorMessage(result, 'Failed to delete downloaded file')
+        );
+      }
     } catch (err) {
       console.error('Failed to delete file:', filePath, err);
     }
