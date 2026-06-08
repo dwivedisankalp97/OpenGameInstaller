@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import sanitizeHtml from 'sanitize-html';
   import {
     fetchAddonsWithConfigure,
     addonServer,
@@ -102,6 +103,39 @@
       return undefined;
     }
   });
+  let sanitizedDescription = $derived.by(() =>
+    sanitizeHtml(gameData?.description ?? '', {
+      allowedTags: [
+        ...sanitizeHtml.defaults.allowedTags,
+        'img',
+        'h1',
+        'h2',
+        'h3',
+        'h4',
+        'h5',
+        'h6',
+        'figure',
+        'figcaption',
+      ],
+      allowedAttributes: {
+        a: ['href', 'name', 'target', 'rel'],
+        img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
+      },
+      allowedSchemes: ['http', 'https', 'mailto'],
+      allowedSchemesByTag: {
+        img: ['http', 'https'],
+      },
+      transformTags: {
+        a: sanitizeHtml.simpleTransform('a', {
+          rel: 'noopener noreferrer',
+          target: '_blank',
+        }),
+        img: sanitizeHtml.simpleTransform('img', {
+          loading: 'lazy',
+        }),
+      },
+    })
+  );
 
   let alreadyOwns = $state(false);
 
@@ -510,7 +544,7 @@
               id="g-descript"
               class="prose max-w-none text-accent-dark pt-4"
             >
-              {@html gameData.description}
+              {@html sanitizedDescription}
             </article>
           </div>
           <!-- Fade gradient overlay at bottom (opaque at bottom edge, fading up) -->
