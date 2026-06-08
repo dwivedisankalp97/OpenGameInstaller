@@ -1,3 +1,5 @@
+<script lang="ts">
+  const wineIconSvg = String.raw`
 <!-- Created with Inkscape (http://www.inkscape.org/) -->
 <svg
   xmlns:dc="http://purl.org/dc/elements/1.1/"
@@ -191,3 +193,7 @@
     />
   </g>
 </svg>
+  `;
+</script>
+
+{@html wineIconSvg}
