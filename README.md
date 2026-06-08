@@ -33,6 +33,12 @@ Go to the [latest release](https://github.com/Nat3z/OpenGameInstaller/releases/l
 
 This is the npm workspace which stores all of the packages required for OpenGameInstaller, including the front-facing GUI `application`, a web-interface for docs `web`, a library to interface with the Real-Debrid API `packages/real-debrid`, a library to interface with the AllDebrid API `packages/all-debrid`, and a library to interface with OpenGameInstaller's addons platform `packages/ogi-addon`.
 
+# Development Setup
+
+For local Windows development, follow [readme-local-windows.md](readme-local-windows.md) before
+running `bun install`. The app uses Electron and native dependencies, so the repo should live outside
+OneDrive or other synced folders and use the pinned Node/Bun versions.
+
 # How do I build addons?
 
 Follow the [Building your first addon](https://ogi.nat3z.com/docs/first-addon) guide to learn how you can create awesome addons that expand OpenGameInstaller!
