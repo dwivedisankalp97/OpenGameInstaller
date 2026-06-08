@@ -1,0 +1,23 @@
+# fix-oobe-addon-selection-state
+
+- Branch: `fix-oobe-addon-selection-state`
+- Priority: `P1`
+- Type: Setup / onboarding correctness
+- Problem: The OOBE custom addon textarea was bound to a plain local variable instead of Svelte state. Svelte warned that updates would not correctly trigger, which could leave typed custom addon repositories stale when finishing setup.
+- Why chosen: Onboarding setup is a high-value first-run path. Users who paste custom addon repositories should have those entries reliably included in the generated config and installation call.
+- Implementation:
+  - Converted the custom addon textarea backing variable to `$state`.
+  - Left existing selected community addon state behavior intact.
+- Files changed:
+  - `application/src/frontend/views/OutOfBoxExperience.svelte`
+- Verification:
+  - `bun run --cwd application typecheck` passed with 0 errors and existing Svelte warnings; warning count dropped from 358 to 357.
+  - `bun run --cwd application build` passed with existing Svelte warnings.
+- UI verification:
+  - Not replayed manually; this fixes Svelte state wiring for an existing textarea without changing layout or navigation.
+- Push status:
+  - Ready to push. The first `git push -u origin fix-oobe-addon-selection-state` attempt timed out after 10 seconds, so it was not retried.
+- Risks:
+  - Low. The change is limited to Svelte state tracking for an existing bound value.
+- Follow-ups:
+  - Consider extracting OOBE form state into smaller components if more onboarding logic changes are needed.
