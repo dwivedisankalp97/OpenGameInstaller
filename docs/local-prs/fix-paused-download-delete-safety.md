@@ -1,0 +1,28 @@
+# fix-paused-download-delete-safety
+
+- Branch: `fix-paused-download-delete-safety`
+- Priority: `P1`
+- Type: Data-loss hardening
+- Problem: Cancelling a paused persisted download cleaned up derived file paths through the generic recursive filesystem delete IPC. That is too broad for an operation that only intends to delete individual downloaded files.
+- Why chosen: The app already persists download records and uses those records during cancel cleanup. A stale or malformed persisted filename should not be able to widen cleanup into deleting directories or unexpected paths.
+- Implementation:
+  - Added a file-only `fs:delete-file` IPC handler that refuses non-file paths and treats missing files as already cleaned up.
+  - Exposed `deleteFileAsync` through preload and frontend typings without changing the existing recursive `deleteAsync` API.
+  - Validated persisted filenames before cleanup and skipped suspicious names containing separators, drive separators, NULs, or `.` / `..`.
+  - Checked IPC results so refused cleanup is logged instead of silently ignored.
+- Files changed:
+  - `application/src/electron/handlers/handler.fs.ts`
+  - `application/src/electron/preload.mts`
+  - `application/src/frontend/global.d.ts`
+  - `application/src/frontend/lib/downloads/persistence.ts`
+- Verification:
+  - `bun run --cwd application typecheck` passed with 0 errors and existing Svelte warnings.
+  - `bun run --cwd application build` passed with existing Svelte warnings.
+- UI verification:
+  - Not replayed manually; this changes filesystem cleanup behavior behind paused-download cancellation and does not alter layout or navigation.
+- Push status:
+  - Ready to push. The first `git push -u origin fix-paused-download-delete-safety` attempt timed out after 10 seconds, so it was not retried.
+- Risks:
+  - Low to medium. Cleanup now skips legacy persisted filenames with path separators instead of deleting them; that may leave a partially downloaded file behind, which is safer than deleting outside the intended file set.
+- Follow-ups:
+  - Consider migrating persisted records to store sanitized target file paths explicitly, so cleanup does not need to reconstruct paths from display metadata.

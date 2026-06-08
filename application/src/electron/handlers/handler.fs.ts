@@ -142,6 +142,22 @@ export default function handler() {
       return err;
     }
   });
+  ipcMain.handle('fs:delete-file', async (_, arg) => {
+    try {
+      arg = resolveFsPath(arg);
+      const stat = await fsAsync.lstat(arg);
+      if (!stat.isFile()) {
+        throw new Error(`Refusing to delete non-file path: ${arg}`);
+      }
+      await fsAsync.unlink(arg);
+      return 'success';
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') {
+        return 'success';
+      }
+      return err;
+    }
+  });
   ipcMain.handle(
     'fs:move',
     async (_, arg: { source: string; destination: string }) => {
