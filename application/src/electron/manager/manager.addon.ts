@@ -50,6 +50,10 @@ export class Addon extends ExecutorAddon {
     }
   }
 
+  async hasExistingInstall(): Promise<boolean> {
+    return this.fileExists(this.installationLogPath);
+  }
+
   private async removeCrashLog(): Promise<void> {
     await rm(this.runCrashLogPath, { force: true });
   }
@@ -147,7 +151,7 @@ export class Addon extends ExecutorAddon {
   }
 
   async install(
-    options: { cleanDependencies?: boolean } = {}
+    options: { cleanDependencies?: boolean; notifyOnFailure?: boolean } = {}
   ): Promise<boolean> {
     sendNotification({
       type: 'info',
@@ -169,16 +173,20 @@ export class Addon extends ExecutorAddon {
         `Error running setup scripts for ${this.config.name}:`,
         err
       );
-      sendNotification({
-        type: 'error',
-        message: 'Error running setup scripts for ' + this.config.name,
-        id: Math.random().toString(36).substring(7),
-      });
+      if (options.notifyOnFailure ?? true) {
+        sendNotification({
+          type: 'error',
+          message: 'Error running setup scripts for ' + this.config.name,
+          id: Math.random().toString(36).substring(7),
+        });
+      }
       return false;
     }
   }
 
-  async ensureInstalled(): Promise<boolean> {
+  async ensureInstalled(
+    options: { notifyOnFailure?: boolean } = {}
+  ): Promise<boolean> {
     const needsSetupRepair = await this.needsSetupRepair();
     if (!needsSetupRepair) {
       return true;
@@ -193,7 +201,10 @@ export class Addon extends ExecutorAddon {
       });
     }
 
-    return this.install({ cleanDependencies });
+    return this.install({
+      cleanDependencies,
+      notifyOnFailure: options.notifyOnFailure,
+    });
   }
 
   async startRegistered(

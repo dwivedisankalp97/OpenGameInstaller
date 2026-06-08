@@ -50,13 +50,19 @@ export async function startAddons(): Promise<void> {
         if (!instance) {
           return undefined;
         }
-        if (!(await instance.ensureInstalled())) {
-          sendNotification({
-            message: `An error occurred when setting up ${addonPath.split(/[/\\]/).pop()}`,
-            id: Math.random().toString(36).substring(7),
-            type: 'error',
-          });
-          return undefined;
+        const hadExistingInstall = await instance.hasExistingInstall();
+        if (
+          !(await instance.ensureInstalled({
+            notifyOnFailure: !hadExistingInstall,
+          }))
+        ) {
+          if (!hadExistingInstall) {
+            return undefined;
+          }
+
+          console.warn(
+            `Setup repair failed for ${addonPath}, starting existing install.`
+          );
         }
 
         console.log(`Starting addon ${addonPath}`);
