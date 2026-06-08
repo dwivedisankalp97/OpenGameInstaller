@@ -3,6 +3,7 @@ import { getDownloadPath, listenUntilDownloadReady } from '@/frontend/utils';
 import { getConfigClientOption } from '@/frontend/lib/config/client';
 import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 import { BaseService } from '@/frontend/lib/downloads/services/BaseService';
+import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
 
 const BASE_URL = 'https://api.torbox.app/v1';
 
@@ -283,16 +284,17 @@ export class TorboxService extends BaseService {
         const downloadUrl = url.toString();
 
         const { flush } = listenUntilDownloadReady();
+        const safeName = sanitizePathSegment(result.name);
+        const safeFilename = sanitizePathSegment(
+          result.filename ?? result.name,
+          'torbox-download'
+        );
+        const localPath =
+          getDownloadPath() + '/' + safeName + '/' + safeFilename + '.zip';
         const downloadID = await window.electronAPI.ddl.download([
           {
             link: downloadUrl,
-            path:
-              getDownloadPath() +
-              '/' +
-              result.name +
-              '/' +
-              result.filename! +
-              '.zip',
+            path: localPath,
             headers: {
               'OGI-Parallel-Limit': '1',
             },
@@ -310,12 +312,7 @@ export class TorboxService extends BaseService {
           downloadID,
           tempId,
           downloadUrl,
-          getDownloadPath() +
-            '/' +
-            result.name +
-            '/' +
-            result.filename +
-            '.zip',
+          localPath,
           'torbox',
           updatedState,
           result

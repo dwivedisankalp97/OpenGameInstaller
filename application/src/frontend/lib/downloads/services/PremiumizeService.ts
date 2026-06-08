@@ -6,6 +6,7 @@ import {
 } from '@/frontend/utils';
 import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 import { BaseService } from '@/frontend/lib/downloads/services/BaseService';
+import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
 
 const BASE_URL = 'https://www.premiumize.me/api';
 
@@ -267,16 +268,17 @@ export class PremiumizeService extends BaseService {
 
       // -- Step 5: Send the direct download to the download handler --
       const { flush } = listenUntilDownloadReady();
+      const safeName = sanitizePathSegment(result.name);
+      const safeFilename = sanitizePathSegment(
+        result.filename ?? result.name,
+        'premiumize-download'
+      );
+      const localPath =
+        getDownloadPath() + '/' + safeName + '/' + safeFilename + '.zip';
       const downloadID = await window.electronAPI.ddl.download([
         {
           link: directDownloadUrl,
-          path:
-            getDownloadPath() +
-            '/' +
-            result.name +
-            '/' +
-            result.filename +
-            '.zip',
+          path: localPath,
           headers: {
             'OGI-Parallel-Limit': '1',
           },
@@ -291,7 +293,7 @@ export class PremiumizeService extends BaseService {
         downloadID,
         tempId,
         directDownloadUrl,
-        getDownloadPath() + '/' + result.name + '/' + result.filename + '.zip',
+        localPath,
         'premiumize',
         updatedState,
         result

@@ -5,6 +5,7 @@ import { createNotification, currentDownloads } from '@/frontend/store';
 import { getDownloadPath } from '@/frontend/lib/core/fs';
 import { addonServer } from '@/frontend/lib/core/ipc';
 import { startDownload } from '@/frontend/lib/downloads/lifecycle';
+import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
 
 /**
  * Handles the initial "request" downloadType where we first need to ask the
@@ -25,6 +26,7 @@ export class RequestService extends BaseService {
 
     // Create a local ID for tracking, similar to real-debrid cases
     const localID = Math.floor(Math.random() * 1000000);
+    const safeName = sanitizePathSegment(result.name);
     currentDownloads.update((downloads) => {
       return [
         ...downloads,
@@ -34,7 +36,7 @@ export class RequestService extends BaseService {
           // changed to avoid special characters in the path and make it work with windows on wine
           id: '' + localID,
           status: 'requesting',
-          downloadPath: getDownloadPath() + '/' + result.name + '/',
+          downloadPath: getDownloadPath() + '/' + safeName + '/',
           downloadSpeed: 0,
           progress: 0,
           appID,

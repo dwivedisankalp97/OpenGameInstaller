@@ -3,6 +3,7 @@ import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 import { currentDownloads } from '@/frontend/store';
 import { getDownloadPath } from '@/frontend/lib/core/fs';
 import { listenUntilDownloadReady } from '@/frontend/lib/downloads/events';
+import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
 /**
  * Handles magnet/torrent downloads that should be routed through Real-Debrid.
  */
@@ -117,11 +118,14 @@ export class RealDebridService extends BaseService {
 
     // Temporarily register an event listener to store any download updates so that we can match our download to the correct downloadID
     const { flush } = listenUntilDownloadReady();
+    const safeName = sanitizePathSegment(result.name);
+    const safeFilename = sanitizePathSegment(result.filename ?? result.name);
+    const localPath = getDownloadPath() + '/' + safeName + '/' + safeFilename;
 
     const downloadID = await window.electronAPI.ddl.download([
       {
         link: download.download,
-        path: getDownloadPath() + '/' + result.name + '/' + result.filename,
+        path: localPath,
       },
     ]);
     const updatedState = flush();
@@ -142,7 +146,7 @@ export class RealDebridService extends BaseService {
       downloadID,
       tempId,
       download.download,
-      getDownloadPath() + '/' + result.name + '/' + result.filename,
+      localPath,
       'realdebrid',
       updatedState,
       result
@@ -218,10 +222,13 @@ export class RealDebridService extends BaseService {
 
     // Temporarily register an event listener to store any download updates so that we can match our download to the correct downloadID
     const { flush } = listenUntilDownloadReady();
+    const safeName = sanitizePathSegment(result.name);
+    const safeFilename = sanitizePathSegment(result.filename ?? result.name);
+    const localPath = getDownloadPath() + '/' + safeName + '/' + safeFilename;
     const downloadID = await window.electronAPI.ddl.download([
       {
         link: download.download,
-        path: getDownloadPath() + '/' + result.name + '/' + result.filename,
+        path: localPath,
         headers: {
           'OGI-Parallel-Limit': '1',
         },
@@ -245,7 +252,7 @@ export class RealDebridService extends BaseService {
       downloadID,
       tempId,
       download.download,
-      getDownloadPath() + '/' + result.name + '/' + result.filename,
+      localPath,
       'realdebrid',
       updatedState,
       result

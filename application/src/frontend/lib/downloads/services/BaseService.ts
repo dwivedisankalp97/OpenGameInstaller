@@ -1,6 +1,7 @@
 import { currentDownloads, type DownloadStatusAndInfo } from '@/frontend/store';
 import { getDownloadPath, updateDownloadStatus } from '@/frontend/utils';
 import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
+import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
 
 /**
  * Base class that all concrete download services should extend. It defines a
@@ -33,10 +34,12 @@ export abstract class BaseService {
     usedDebridService: string
   ) {
     const tempId = Math.random().toString(36).substring(2, 15);
+    const safeName = sanitizePathSegment(result.name);
     currentDownloads.update((downloads) => {
       return [
         ...downloads,
         {
+          ...result,
           id: '' + tempId,
           downloadSize: 0,
           status: 'rd-downloading',
@@ -45,9 +48,8 @@ export abstract class BaseService {
           progress: 0,
           // im lazy to type this every single time. so this will do.
           usedDebridService: usedDebridService as any,
-          downloadPath: getDownloadPath() + '/' + result.name,
+          downloadPath: getDownloadPath() + '/' + safeName,
           downloadSpeed: 0,
-          ...result,
         },
       ];
     });
