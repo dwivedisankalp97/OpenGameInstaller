@@ -1,4 +1,5 @@
 import { basename } from '@/frontend/lib/core/fs';
+import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
 
 /**
  * Resolves the path to a RAR archive for debrid DDL flows. Handles a direct
@@ -69,6 +70,9 @@ export async function unrarAndReturnOutputDir(params: {
     rarFilePath,
     downloadId,
   });
+  if (!extractedDir) {
+    throw new Error('RAR extraction did not return an output directory');
+  }
   try {
     if (rarFilePath) {
       window.electronAPI.fs.delete(rarFilePath);
@@ -84,16 +88,23 @@ export async function unzipAndReturnOutputDir(params: {
   zipFilePath: string;
   outputDirBase: string;
   downloadId: string;
-}): Promise<string | undefined> {
+}): Promise<string> {
   const { zipFilePath, outputDirBase, downloadId } = params;
   console.log('Extracting ZIP file:', zipFilePath);
-  let queriedOutput: string | null = await window.electronAPI.fs.unzip({
-    zipFilePath,
-    outputDir: outputDirBase,
-    downloadId,
-  });
+  let queriedOutput: string | null;
+  try {
+    queriedOutput = await window.electronAPI.fs.unzip({
+      zipFilePath,
+      outputDir: outputDirBase,
+      downloadId,
+    });
+  } catch (error) {
+    throw new Error(
+      normalizeErrorMessage(error, 'Failed to extract ZIP file')
+    );
+  }
   if (!queriedOutput) {
-    return undefined;
+    throw new Error('ZIP extraction did not return an output directory');
   }
   let outputDir = queriedOutput;
   console.log('ZIP file extracted successfully');

@@ -12,6 +12,7 @@ import {
   unzipAndReturnOutputDir,
 } from '@/frontend/lib/setup/extraction';
 import { runSetupApp, runSetupAppUpdate } from '@/frontend/lib/setup/setup';
+import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
 
 export async function loadFailedSetups() {
   try {
@@ -47,7 +48,10 @@ export async function loadFailedSetups() {
       }
     });
 
-    const loadedSetups = Array.from(byDownloadId.values());
+    const loadedSetups = Array.from(byDownloadId.values()).map((setup) => ({
+      ...setup,
+      error: normalizeErrorMessage(setup.error, 'Setup failed'),
+    }));
     console.log('loadedSetups', loadedSetups);
     failedSetups.set(loadedSetups);
   } catch (error) {
@@ -73,7 +77,7 @@ export function removeFailedSetup(setupId: string) {
 export function saveFailedSetup(setupInfo: {
   downloadInfo: DownloadStatusAndInfo;
   setupData: SetupCommandData;
-  error: string;
+  error: unknown;
   should: 'call-addon' | 'call-unrar' | 'call-unzip';
 }) {
   try {
@@ -87,6 +91,7 @@ export function saveFailedSetup(setupInfo: {
       id: failedSetupId,
       timestamp: Date.now(),
       ...setupInfo,
+      error: normalizeErrorMessage(setupInfo.error, 'Setup failed'),
       retryCount: 0,
     };
 
@@ -113,12 +118,13 @@ export function saveFailedSetup(setupInfo: {
 }
 
 export async function retryFailedSetup(failedSetup: FailedSetup) {
-  const updateRetry = (newSetup: FailedSetup, error: string) => {
+  const updateRetry = (newSetup: FailedSetup, error: unknown) => {
+    const errorMessage = normalizeErrorMessage(error, 'Retry failed');
     const updatedSetup = {
       ...newSetup,
       id: failedSetup.id,
       retryCount: failedSetup.retryCount + 1,
-      error: error as string,
+      error: errorMessage,
     };
     console.log('newSetup', newSetup);
     console.log('failedSetup', failedSetup);
@@ -207,13 +213,12 @@ export async function retryFailedSetup(failedSetup: FailedSetup) {
         '/' +
         filename;
       const outputBase = originalZipFilePath.replace(/\.zip$/g, '');
-      const attemptUnzip: () => Promise<string | undefined> = async () => {
+      const attemptUnzip: () => Promise<string> = async () => {
         const output = await unzipAndReturnOutputDir({
           zipFilePath: originalZipFilePath,
           outputDirBase: outputBase,
           downloadId: tempId,
         });
-        if (!output) return undefined;
         return output;
       };
 
@@ -299,7 +304,7 @@ export async function retryFailedSetup(failedSetup: FailedSetup) {
       createNotification({
         id: Math.random().toString(36).substring(7),
         type: 'error',
-        message: `Failed to retry setup for ${failedSetup.downloadInfo.name}`,
+        message: `Failed to retry setup for ${failedSetup.downloadInfo.name}: ${normalizeErrorMessage(error, 'Retry failed')}`,
       });
       updateRetry(
         {
@@ -308,7 +313,7 @@ export async function retryFailedSetup(failedSetup: FailedSetup) {
           setupData: failedSetup.setupData,
           should: failedSetup.should,
         },
-        error as string
+        error
       );
     }
   } catch (error: unknown) {
@@ -317,9 +322,9 @@ export async function retryFailedSetup(failedSetup: FailedSetup) {
     createNotification({
       id: Math.random().toString(36).substring(7),
       type: 'error',
-      message: `Failed to retry setup for ${failedSetup.downloadInfo.name}`,
+      message: `Failed to retry setup for ${failedSetup.downloadInfo.name}: ${normalizeErrorMessage(error, 'Retry failed')}`,
     });
 
-    updateRetry(failedSetup, error as string);
+    updateRetry(failedSetup, error);
   }
 }

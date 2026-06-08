@@ -7,10 +7,27 @@ function waitForChildProcess(
   errorMessage: string
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    childProcess.once('error', reject);
+    let output = '';
+    const collectOutput = (data: Buffer) => {
+      output += data.toString();
+    };
+
+    childProcess.stdout?.on('data', collectOutput);
+    childProcess.stderr?.on('data', collectOutput);
+    childProcess.once('error', (error) => {
+      reject(new Error(`${errorMessage}: ${error.message}`));
+    });
     childProcess.once('close', (code) => {
       if (code !== 0) {
-        reject(new Error(errorMessage));
+        const trimmedOutput = output.trim();
+        const outputDetails = trimmedOutput
+          ? `\n${trimmedOutput.slice(-4000)}`
+          : '';
+        reject(
+          new Error(
+            `${errorMessage} (exit code ${code ?? 'unknown'})${outputDetails}`
+          )
+        );
         return;
       }
 
@@ -55,7 +72,12 @@ export async function extraction(filePath: string, outputDir: string) {
 
   if (process.platform === 'win32') {
     // expect 7zip to be installed, and use 7zip to unrar
-    const childProcess = spawn(s7ZipPath, ['x', filePath, '-o', outputDir]);
+    const childProcess = spawn(s7ZipPath, [
+      'x',
+      '-y',
+      filePath,
+      `-o${outputDir}`,
+    ]);
     return await waitForChildProcess(childProcess, 'Failed to extract file');
   } else if (process.platform === 'linux' || process.platform === 'darwin') {
     if (lowerCaseFilePath.endsWith('.zip')) {
