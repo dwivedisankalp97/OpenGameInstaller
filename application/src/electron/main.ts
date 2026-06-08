@@ -463,6 +463,18 @@ function isAllowedRendererNavigation(navigationUrl: string): boolean {
   );
 }
 
+function isAllowedExternalUrl(externalUrl: string): boolean {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(externalUrl);
+  } catch {
+    console.error('Blocked external open for malformed URL:', externalUrl);
+    return false;
+  }
+
+  return parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:';
+}
+
 /**
  * Runs when the main app page has finished loading in the main window (second ready-to-show).
  */
@@ -580,7 +592,14 @@ async function onMainAppReady() {
   convertLibrary();
 
   mainWindow?.webContents?.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url);
+    if (isAllowedExternalUrl(details.url)) {
+      void shell.openExternal(details.url).catch((error) => {
+        console.error('Failed to open external URL:', details.url, error);
+      });
+    } else {
+      console.warn('Blocked external open to:', details.url);
+    }
+
     return { action: 'deny' };
   });
 

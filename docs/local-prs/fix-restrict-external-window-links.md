@@ -1,0 +1,25 @@
+# fix-restrict-external-window-links
+
+- Branch: `fix-restrict-external-window-links`
+- Priority: `P1`
+- Type: Security / navigation hardening
+- Problem: Renderer-triggered `window.open` calls were denied inside the app window, but every requested URL was still passed directly to `shell.openExternal`. That allowed non-web protocols or malformed URLs to reach the OS external opener.
+- Why chosen: The app already has a strict renderer navigation guard. External window links are the adjacent escape path and should have the same defensive posture.
+- Implementation:
+  - Added an Electron main-process external URL allowlist.
+  - Allowed only `http:` and `https:` URLs to open externally.
+  - Logged and denied malformed, file, and custom-protocol external opens.
+  - Captured `shell.openExternal` failures to avoid unhandled promise behavior.
+- Files changed:
+  - `application/src/electron/main.ts`
+- Verification:
+  - `bun run --cwd application typecheck` passed with 0 errors and existing Svelte warnings.
+  - `bun run --cwd application build` passed with existing Svelte warnings.
+- UI verification:
+  - Not replayed manually; this changes Electron link handoff validation without changing renderer layout or navigation.
+- Push status:
+  - Pending.
+- Risks:
+  - Low. Custom-protocol links such as `mailto:` or app-specific launcher URLs will no longer open from renderer `window.open`; none were found in the current app scan.
+- Follow-ups:
+  - If a future feature intentionally needs a non-web external protocol, add it explicitly with a narrow allowlist and a call-site justification.
