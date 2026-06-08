@@ -632,6 +632,8 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
   mainWindow = new BrowserWindow({
     width: gameLaunchMode ? 1280 : 1000,
     height: gameLaunchMode ? 720 : 700,
+    minWidth: gameLaunchMode ? 1280 : 900,
+    minHeight: gameLaunchMode ? 720 : 600,
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
@@ -642,7 +644,7 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
     title: 'OpenGameInstaller',
     fullscreen: gameLaunchMode,
     fullscreenable: gameLaunchMode,
-    resizable: gameLaunchMode,
+    resizable: true,
     icon: getAppResourcePath('public', 'favicon.ico'),
     autoHideMenuBar: true,
     show: false,

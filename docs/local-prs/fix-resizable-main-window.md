@@ -1,0 +1,24 @@
+# fix-resizable-main-window
+
+- Branch: `fix-resizable-main-window`
+- Priority: `P2`
+- Type: Desktop UX
+- Problem: The normal OpenGameInstaller window was created with `resizable: false`, which prevented users from resizing the catalog and settings UI.
+- Why chosen: A fixed-size desktop window makes the catalog harder to browse, especially on high-DPI displays or when multitasking. This is a focused UX fix that keeps startup and navigation behavior unchanged.
+- Implementation:
+  - Enabled resizing for the main BrowserWindow.
+  - Added conservative minimum window dimensions so the existing layout is not squeezed into unusable sizes.
+  - Preserved the existing game launch fullscreen sizing behavior.
+- Files changed:
+  - `application/src/electron/main.ts`
+- Verification:
+  - `bun run --cwd application typecheck` passed with 0 errors and the existing 353 Svelte warnings.
+  - `bun run --cwd application build` passed with existing Svelte warnings after rerunning outside the sandbox because Windows blocked the initial esbuild spawn with `EPERM`.
+- UI verification:
+  - Captured the current OpenGameInstaller window via Computer Use. The already-running window still reflected the previous non-resizable BrowserWindow options; this change takes effect after Electron restarts.
+- Push status:
+  - Pending.
+- Risks:
+  - Low. The default window size and fullscreen game launch mode remain unchanged.
+- Follow-ups:
+  - Revisit responsive layout polish in the catalog and settings views after the window can resize.
