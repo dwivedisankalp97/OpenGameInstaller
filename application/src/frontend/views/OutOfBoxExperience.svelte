@@ -631,13 +631,13 @@
         {#if selectedTorrenter === 'real-debrid'}
           <input
             data-rd-key
+            id="oobe-real-debrid-key"
             type="text"
             onchange={submitTorrenter}
             placeholder="Real Debrid API Key"
             class="w-full p-3 bg-surface border border-accent-light rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
           />
-          <!-- svelte-ignore a11y_label_has_associated_control -->
-          <label class="text-sm text-text-muted mt-2"
+          <label for="oobe-real-debrid-key" class="text-sm text-text-muted mt-2"
             >Insert your <a
               href="https://real-debrid.com/apitoken"
               target="_blank"
@@ -664,24 +664,30 @@
             <span class="items-center justify-center flex flex-col flex-1">
               <input
                 data-qb-ip
+                id="oobe-qb-host"
                 type="text"
                 onchange={submitTorrenter}
                 placeholder="Host"
                 value="http://127.0.0.1"
                 class="w-full p-3 bg-surface border border-accent-light rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
               />
-              <label class="text-sm text-text-muted mt-1">Hostname</label>
+              <label for="oobe-qb-host" class="text-sm text-text-muted mt-1"
+                >Hostname</label
+              >
             </span>
             <span class="items-center justify-center flex flex-col w-24">
               <input
                 data-qb-port
+                id="oobe-qb-port"
                 type="text"
                 onchange={submitTorrenter}
                 placeholder="Port"
                 value="8080"
                 class="w-full p-3 bg-surface border border-accent-light rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
               />
-              <label class="text-sm text-text-muted mt-1">Port</label>
+              <label for="oobe-qb-port" class="text-sm text-text-muted mt-1"
+                >Port</label
+              >
             </span>
           </div>
 
@@ -691,24 +697,32 @@
             <span class="items-center justify-center flex flex-col w-32">
               <input
                 data-qb-username
+                id="oobe-qb-username"
                 type="text"
                 onchange={submitTorrenter}
                 placeholder="Username"
                 value=""
                 class="w-full p-3 bg-surface border border-accent-light rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
               />
-              <label class="text-sm text-text-muted mt-1">Username</label>
+              <label
+                for="oobe-qb-username"
+                class="text-sm text-text-muted mt-1">Username</label
+              >
             </span>
             <span class="items-center justify-center flex flex-col flex-1">
               <input
                 data-qb-pwd
+                id="oobe-qb-password"
                 type="password"
                 onchange={submitTorrenter}
                 placeholder="Password"
                 value=""
                 class="w-full p-3 bg-surface border border-accent-light rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
               />
-              <label class="text-sm text-text-muted mt-1">Password</label>
+              <label
+                for="oobe-qb-password"
+                class="text-sm text-text-muted mt-1">Password</label
+              >
             </span>
           </div>
         {:else if selectedTorrenter === 'webtorrent'}
@@ -735,13 +749,13 @@
         {:else if selectedTorrenter === 'torbox'}
           <input
             data-torbox-key
+            id="oobe-torbox-key"
             type="text"
             onchange={submitTorrenter}
             placeholder="TorBox API Key"
             class="w-full p-3 bg-surface border border-accent-light rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
           />
-          <!-- svelte-ignore a11y_label_has_associated_control -->
-          <label class="text-sm text-text-muted mt-2"
+          <label for="oobe-torbox-key" class="text-sm text-text-muted mt-2"
             >Insert your <a
               href="https://torbox.app/settings"
               target="_blank"
@@ -752,13 +766,13 @@
         {:else if selectedTorrenter === 'premiumize'}
           <input
             data-premiumize-key
+            id="oobe-premiumize-key"
             type="text"
             onchange={submitTorrenter}
             placeholder="Premiumize API Key"
             class="w-full p-3 bg-surface border border-accent-light rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
           />
-          <!-- svelte-ignore a11y_label_has_associated_control -->
-          <label class="text-sm text-text-muted mt-2"
+          <label for="oobe-premiumize-key" class="text-sm text-text-muted mt-2"
             >Insert your <a
               href="https://www.premiumize.me/account"
               target="_blank"
@@ -769,13 +783,13 @@
         {:else if selectedTorrenter === 'all-debrid'}
           <input
             data-alldebrid-key
+            id="oobe-alldebrid-key"
             type="text"
             onchange={submitTorrenter}
             placeholder="AllDebrid API Key"
             class="w-full p-3 bg-surface border border-accent-light rounded-lg focus:outline-none focus:ring-2 focus:ring-accent"
           />
-          <!-- svelte-ignore a11y_label_has_associated_control -->
-          <label class="text-sm text-text-muted mt-2"
+          <label for="oobe-alldebrid-key" class="text-sm text-text-muted mt-2"
             >Insert your <a
               href="https://alldebrid.com/apikeys"
               target="_blank"

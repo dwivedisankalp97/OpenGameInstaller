@@ -1,0 +1,24 @@
+# fix-oobe-form-label-associations
+
+- Branch: `fix-oobe-form-label-associations`
+- Priority: `P2`
+- Type: Accessibility / setup usability
+- Problem: Several OOBE setup inputs had visible labels that were not associated with their controls. Some API key labels were hidden behind `svelte-ignore` comments, while qBittorrent labels produced active accessibility warnings.
+- Why chosen: First-run setup should be accessible and predictable for keyboard, screen-reader, and autofill users. This is a focused fix that does not alter setup behavior.
+- Implementation:
+  - Added stable `id` attributes to OOBE torrent/debrid setup inputs.
+  - Added matching `for` attributes to their labels.
+  - Removed local `svelte-ignore a11y_label_has_associated_control` comments that are no longer needed.
+- Files changed:
+  - `application/src/frontend/views/OutOfBoxExperience.svelte`
+- Verification:
+  - `bun run --cwd application typecheck` passed with 0 errors and existing Svelte warnings; warning count dropped from 357 to 353.
+  - `bun run --cwd application build` passed with existing Svelte warnings.
+- UI verification:
+  - Not replayed manually; this is semantic form wiring only and keeps existing markup structure.
+- Push status:
+  - Ready to push. The first `git push -u origin fix-oobe-form-label-associations` attempt timed out after 10 seconds, so it was not retried.
+- Risks:
+  - Low. Existing `data-*` selectors and input values are unchanged.
+- Follow-ups:
+  - Consider improving OOBE validation messages for empty API key fields in a separate branch.
