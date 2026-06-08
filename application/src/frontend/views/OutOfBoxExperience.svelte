@@ -17,7 +17,7 @@
     | 'premiumize'
     | '' = $state('webtorrent');
   let fulfilledRequirements = $state(false);
-  let addons = '';
+  let addons = $state('');
   let addonSearch = $state('');
   let selectedAddons = $state<string[]>([
     'https://github.com/Nat3z/steam-integration',
