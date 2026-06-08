@@ -1,0 +1,24 @@
+# pin-electron-installer-version
+
+- Branch: `codex/pin-electron-installer-version`
+- Priority: `P1`
+- Type: Windows packaging
+- Problem: Electron Builder could not produce the Windows installer because Electron was declared as a version range and the builder could not infer a fixed Electron version from the workspace install.
+- Why chosen: Installer builds need reproducible Electron metadata, especially on fresh Windows clones where package managers may hoist dependencies differently.
+- Implementation:
+  - Pinned Electron to the installed `40.10.2` version in the root and application manifests.
+  - Refreshed `bun.lock` so the pinned Electron dependency and stale workspace package versions match the current manifests.
+- Files changed:
+  - `package.json`
+  - `application/package.json`
+  - `bun.lock`
+- Verification:
+  - `bun install` completed successfully after rerunning outside the sandbox because the sandbox temp directory returned `AccessDenied`.
+  - `bun run --cwd application electron-pack -- --win nsis --publish never` produced `application/dist/OpenGameInstaller Setup 4.0.2.exe`.
+  - The packaged main bundle no longer contains the installer updater entrypoints; only the Linux UMU release URL remains.
+- Push status:
+  - Pending.
+- Risks:
+  - Low. This does not change application code; it makes the installer dependency resolution deterministic.
+- Follow-ups:
+  - Keep Electron upgrades intentional and update this pin with the lockfile in the same change.
