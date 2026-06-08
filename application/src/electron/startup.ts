@@ -660,7 +660,9 @@ export async function reinstallAddonDependencies(
       );
       try {
         const instance = await Addon.load(addonPath);
-        const success = instance ? await instance.install() : false;
+        const success = instance
+          ? await instance.install({ cleanDependencies: true })
+          : false;
         if (success) {
           console.log(`[startup] Successfully set up ${addonName}`);
         } else {
