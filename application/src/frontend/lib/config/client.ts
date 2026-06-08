@@ -77,22 +77,89 @@ export function getConfigClientOption<T>(id: string): T | null {
   );
   return JSON.parse(config) as T;
 }
+
+function configuredAddonId(addon: string): string {
+  if (addon.startsWith('local:')) {
+    return addon.split(/[/\\]/).filter(Boolean).pop() ?? addon;
+  }
+
+  return addon.split(/[/\\]/).filter(Boolean).pop() ?? addon;
+}
+
+function configuredAddonIds(): string[] {
+  return (
+    getConfigClientOption<{ addons?: string[] }>('general')?.addons?.filter(
+      (addonId): addonId is string => typeof addonId === 'string'
+    ) ?? []
+  ).map(configuredAddonId);
+}
+
+function hasAddonEventMetadata(addons: ConfigTemplateAndInfo[]): boolean {
+  return addons.some(
+    (addon) =>
+      addon.eventsAvailable !== undefined && addon.eventsAvailable.length > 0
+  );
+}
+
+function warnMissingConfiguredAddons(
+  expectedAddonIds: string[],
+  addons: ConfigTemplateAndInfo[]
+) {
+  if (expectedAddonIds.length === 0) return;
+
+  const connectedAddonIds = new Set(addons.map((addon) => addon.id));
+  const missingAddonIds = expectedAddonIds.filter(
+    (addonId) => !connectedAddonIds.has(addonId)
+  );
+
+  if (missingAddonIds.length > 0) {
+    console.warn(
+      `Configured addon(s) not connected: ${missingAddonIds.join(', ')}`
+    );
+  }
+}
+
+async function waitForAddonEventAvailability(
+  fallbackAddons: ConfigTemplateAndInfo[],
+  maxWaitMs = 3_000,
+  pollMs = 100
+): Promise<ConfigTemplateAndInfo[]> {
+  const deadline = Date.now() + maxWaitMs;
+  let latestAddons = fallbackAddons;
+
+  while (Date.now() < deadline) {
+    latestAddons = await queryConnectedAddons<ConfigTemplateAndInfo>();
+
+    if (hasAddonEventMetadata(latestAddons)) {
+      return latestAddons;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+
+  return latestAddons;
+}
+
 async function waitForConfiguredAddons(
   maxWaitMs = 15_000,
   pollMs = 100
 ): Promise<ConfigTemplateAndInfo[]> {
+  const expectedAddonIds = configuredAddonIds();
+  const expectedAddonCount = expectedAddonIds.length;
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
     const addons = await queryConnectedAddons<ConfigTemplateAndInfo>();
     if (addons.length === 0) {
-      return addons;
-    }
-    if (addons.every((addon) => addon.configTemplate !== undefined)) {
+      if (expectedAddonCount === 0) return addons;
+    } else if (addons.every((addon) => addon.configTemplate !== undefined)) {
+      warnMissingConfiguredAddons(expectedAddonIds, addons);
       return addons;
     }
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
-  return queryConnectedAddons<ConfigTemplateAndInfo>();
+  const addons = await queryConnectedAddons<ConfigTemplateAndInfo>();
+  warnMissingConfiguredAddons(expectedAddonIds, addons);
+  return addons;
 }
 
 export async function fetchAddonsWithConfigure() {
@@ -140,5 +207,5 @@ export async function fetchAddonsWithConfigure() {
     })
   );
 
-  return addons;
+  return waitForAddonEventAvailability(addons);
 }

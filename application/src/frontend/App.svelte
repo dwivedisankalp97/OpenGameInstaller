@@ -15,8 +15,8 @@
     getConfigClientOption,
     addonServer,
     isAddonEventAvailable,
-    queryConnectedAddons,
     reconnectClientSdk,
+    type ConfigTemplateAndInfo,
   } from '@/frontend/utils';
   import Notifications from '@/frontend/managers/NotificationManager.svelte';
   import NotificationSideView from '@/frontend/components/NotificationSideView.svelte';
@@ -45,11 +45,7 @@
   import ConfigurationModal from '@/frontend/components/modal/ConfigurationModal.svelte';
   import LibraryView from '@/frontend/views/LibraryView.svelte';
   import GameManager from '@/frontend/managers/GameManager.svelte';
-  import type {
-    BasicLibraryInfo,
-    ConfigurationFile,
-    OGIAddonConfiguration,
-  } from '@ogi-sdk/connect';
+  import type { BasicLibraryInfo } from '@ogi-sdk/connect';
   import Debug from '@/frontend/managers/Debug.svelte';
   import DiscoverView from '@/frontend/views/DiscoverView.svelte';
   import RootPasswordGranter from '@/frontend/managers/RootPasswordGranter.svelte';
@@ -62,10 +58,6 @@
   } from '@/frontend/states.svelte';
   import GameLaunchOverlay from '@/frontend/components/GameLaunchOverlay.svelte';
 
-  interface ConfigTemplateAndInfo extends OGIAddonConfiguration {
-    configTemplate: ConfigurationFile;
-  }
-
   // post config to server for each addon
 
   let finishedOOBE = $state(true);
@@ -76,6 +68,9 @@
   let collapsedAddons: Set<string> = $state(new Set());
   let loadingAddons: Set<string> = $state(new Set());
   let emptyAddons: Set<string> = $state(new Set());
+  let addonsReady = $state(false);
+  let searchCapabilityRefreshAttempted = $state(false);
+  let addonRefreshPromise: Promise<ConfigTemplateAndInfo[]> | null = null;
 
   let recentlyLaunchedApps: LibraryInfo[] = $state([]);
 
@@ -164,10 +159,31 @@
     window.gamepadNavigator.init();
   });
 
+  function searchableAddons(source = addons) {
+    return source.filter((addon) =>
+      isAddonEventAvailable(addon, 'library-search')
+    );
+  }
+
+  async function refreshAddons() {
+    if (addonRefreshPromise) return addonRefreshPromise;
+
+    addonRefreshPromise = fetchAddonsWithConfigure()
+      .then((addonData) => {
+        addons = addonData;
+        addonsReady = true;
+        return addonData;
+      })
+      .finally(() => {
+        addonRefreshPromise = null;
+      });
+
+    return addonRefreshPromise;
+  }
+
   async function initializeSearch() {
     try {
-      const addonData = await queryConnectedAddons<ConfigTemplateAndInfo>();
-      addons = addonData;
+      await refreshAddons();
 
       const online = await window.electronAPI.app.isOnline();
       isOnline.set(online);
@@ -205,15 +221,22 @@
 
       loadingResults.set(true);
       showSearchResults = true;
-      const connectedAddonIds = new Set(addons.map((addon) => addon.id));
-      const configuredAddons = await fetchAddonsWithConfigure();
-      const searchAddons = configuredAddons.filter(
-        (addon) =>
-          connectedAddonIds.has(addon.id) &&
-          isAddonEventAvailable(addon, 'library-search')
-      );
+      let searchAddons = searchableAddons();
 
-      // Check if search was cancelled after fetching addons
+      if (
+        searchAddons.length === 0 &&
+        (!addonsReady || !searchCapabilityRefreshAttempted)
+      ) {
+        searchCapabilityRefreshAttempted = true;
+        const refreshedAddons = await refreshAddons();
+
+        // Check if search was cancelled after refreshing addons
+        if (signal.aborted || query !== activeQuery) return;
+
+        searchAddons = searchableAddons(refreshedAddons);
+      }
+
+      // Check if search was cancelled after reading addons
       if (signal.aborted || query !== activeQuery) return;
 
       // Reset loading states
@@ -424,7 +447,8 @@
   });
   document.addEventListener('addon-connected', (event) => {
     if (event instanceof CustomEvent) {
-      fetchAddonsWithConfigure();
+      searchCapabilityRefreshAttempted = false;
+      void refreshAddons();
     }
   });
   currentStorePageOpened.subscribe((value) => {
