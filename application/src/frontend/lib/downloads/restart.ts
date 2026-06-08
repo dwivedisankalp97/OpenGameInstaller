@@ -2,6 +2,7 @@ import {
   createNotification,
   type DownloadStatusAndInfo,
 } from '@/frontend/store';
+import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
 import { getDownloadPath } from '@/frontend/lib/core/fs';
 import {
   getDownloadItem,
@@ -239,24 +240,30 @@ export async function restartDownload(
     return true;
   } catch (error) {
     console.error('Error restarting download:', error);
+    const errorMessage = normalizeErrorMessage(
+      error,
+      'Failed to restart download'
+    );
 
     // Use newDownloadId instead of stale pausedState.id
     if (newDownloadId) {
       updateDownloadStatus(newDownloadId, {
         status: 'error',
-        error: 'Failed to restart download',
+        error: errorMessage,
       });
     } else {
       updateDownloadStatus(pausedState.id, {
         status: 'error',
-        error: 'Failed to restart download',
+        error: errorMessage,
       });
     }
 
     createNotification({
       id: Math.random().toString(36).substring(2, 9),
       type: 'error',
-      message: `Failed to restart download: ${pausedState.downloadInfo.name}`,
+      message:
+        `Failed to restart download: ${pausedState.downloadInfo.name}. ` +
+        errorMessage,
     });
 
     return false;

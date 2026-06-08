@@ -1,0 +1,25 @@
+# fix-download-control-error-details
+
+- Branch: `fix-download-control-error-details`
+- Priority: `P2`
+- Type: Reliability / user-facing error handling
+- Problem: Pause, resume, cancel, and restart flows still used generic failure text in several places. That made backend or Electron failures hard to understand and could hide structured errors behind vague notifications.
+- Why chosen: The recent extraction fix added a shared error normalizer to prevent `[Object Object]`-style messages. Download control flows are adjacent user-facing paths that should use the same normalization behavior.
+- Implementation:
+  - Reused `normalizeErrorMessage` in restart, pause, resume, and cancel failure paths.
+  - Preserved restart failure details in the download status error field.
+  - Surfaced pause backend failures instead of silently reverting the download to `downloading`.
+- Files changed:
+  - `application/src/frontend/lib/downloads/restart.ts`
+  - `application/src/frontend/lib/downloads/pause-resume.ts`
+- Verification:
+  - `bun run --filter 'opengameinstaller-gui' typecheck` passed with 0 errors and existing Svelte warnings.
+  - `bun run --cwd application build` passed with existing Svelte warnings.
+- UI verification:
+  - Not replayed manually; this is a notification/status error-message change with no layout or navigation change.
+- Push status:
+  - Ready to push. The first `git push -u origin fix-download-control-error-details` attempt timed out after 10 seconds, so it was not retried.
+- Risks:
+  - Low. Changes are scoped to catch paths and reuse an existing error-message helper.
+- Follow-ups:
+  - Consider adding unit coverage for `normalizeErrorMessage` and download-control error branches if a frontend test harness is introduced.
