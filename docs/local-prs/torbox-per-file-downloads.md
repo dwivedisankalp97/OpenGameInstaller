@@ -1,0 +1,27 @@
+# torbox-per-file-downloads
+
+- Branch: `codex/torbox-per-file-downloads`
+- Priority: `P1`
+- Type: Download performance
+- Problem: TorBox downloads were always requested as provider ZIP archives, forcing a large local extraction step after the download finished.
+- Why chosen: TorBox exposes per-file `requestdl` permalinks with `file_id`. Using them avoids provider ZIP creation, local ZIP download overhead, and post-download extraction for normal cached torrents.
+- Implementation:
+  - Fetch TorBox torrent metadata from `mylist` once the torrent is ready.
+  - Build per-file TorBox request permalinks with `file_id`, `redirect=true`, and `append_name=true`.
+  - Feed those permalinks into the existing multi-file DDL queue with range chunking disabled per file.
+  - Preserve sanitized relative paths and dedupe collisions.
+  - Keep the legacy ZIP path as a fallback when TorBox file metadata is unavailable.
+  - Skip TorBox/Premiumize ZIP extraction unless the completed download path is actually a `.zip`.
+  - Let pause/resume/restart preserve debrid multi-file jobs, not just direct downloads.
+- Files changed:
+  - `application/src/frontend/lib/downloads/services/TorboxService.ts`
+  - `application/src/frontend/managers/DownloadManager.svelte`
+  - `application/src/frontend/lib/downloads/pause-resume.ts`
+  - `application/src/frontend/lib/downloads/restart.ts`
+- Verification:
+  - `bun run --cwd application typecheck` passed with 0 errors and the existing 353 Svelte warnings.
+  - `bun run --cwd application build` passed with existing Svelte warnings.
+- Risks:
+  - Medium. This changes the TorBox happy path from one ZIP download to a multi-file download queue; large torrents with many tiny files may perform differently, but the ZIP fallback remains for missing metadata.
+- Follow-ups:
+  - Add a provider-level setting or heuristic to fall back to ZIP for unusually high file counts if users observe API throttling or file-system overhead.

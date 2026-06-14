@@ -104,8 +104,13 @@
 
     // Move existing files into old_files before setup unless this update opted out.
     const currentFiles = await window.electronAPI.fs.getFilesInDir(outputDir);
+    const downloadedFileRoots = (downloadedItem.files ?? []).flatMap((file) => {
+      const normalized = file.name.replace(/\\/g, '/');
+      const root = normalized.split('/').find(Boolean);
+      return root && root !== normalized ? [normalized, root] : [normalized];
+    });
     const filesNotToMove = [
-      ...(downloadedItem.files ?? []).map((file) => file.name),
+      ...downloadedFileRoots,
       basename(downloadedItem.downloadPath),
       'old_files',
     ];
@@ -296,10 +301,12 @@
     }
 
     // handle torbox zip extraction
-    if (
-      downloadedItem.usedDebridService === 'torbox' ||
-      downloadedItem.usedDebridService === 'premiumize'
-    ) {
+    const shouldExtractZip =
+      (downloadedItem.usedDebridService === 'torbox' ||
+        downloadedItem.usedDebridService === 'premiumize') &&
+      /\.zip$/i.test(downloadedItem.downloadPath.replace(/[\/\\]+$/, ''));
+
+    if (shouldExtractZip) {
       // Initialize setup logs for this download
       setupLogs.update((logs) => ({
         ...logs,

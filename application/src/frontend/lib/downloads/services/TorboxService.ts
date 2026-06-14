@@ -4,6 +4,7 @@ import { getConfigClientOption } from '@/frontend/lib/config/client';
 import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 import { BaseService } from '@/frontend/lib/downloads/services/BaseService';
 import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
+import { updateDownloadStatus } from '@/frontend/lib/downloads/lifecycle';
 
 const BASE_URL = 'https://api.torbox.app/v1';
 
@@ -51,6 +52,73 @@ type TorboxTorrentListResponse = {
   detail: string;
   data: TorboxTorrent[];
 };
+
+function sanitizeRelativePath(path: string, fallback: string): string {
+  const segments = path
+    .replace(/[/\\]+/g, '/')
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment && segment !== '.' && segment !== '..')
+    .map((segment, index) => sanitizePathSegment(segment, `${fallback}-${index}`));
+
+  return segments.join('/') || sanitizePathSegment(fallback);
+}
+
+function dedupeRelativePaths(paths: string[]): string[] {
+  const seen = new Map<string, number>();
+  const outputs = new Set<string>();
+
+  return paths.map((path) => {
+    const key = path.toLowerCase();
+    const count = seen.get(key) ?? 0;
+    seen.set(key, count + 1);
+
+    if (count === 0 && !outputs.has(key)) {
+      outputs.add(key);
+      return path;
+    }
+
+    const slash = path.lastIndexOf('/');
+    const directory = slash >= 0 ? path.slice(0, slash + 1) : '';
+    const filename = slash >= 0 ? path.slice(slash + 1) : path;
+    const dot = filename.lastIndexOf('.');
+    let suffix = count + 1;
+
+    while (true) {
+      const candidateName =
+        dot > 0
+          ? `${filename.slice(0, dot)}_${suffix}${filename.slice(dot)}`
+          : `${filename}_${suffix}`;
+      const candidate = `${directory}${candidateName}`;
+      const candidateKey = candidate.toLowerCase();
+      if (!outputs.has(candidateKey)) {
+        outputs.add(candidateKey);
+        return candidate;
+      }
+      suffix++;
+    }
+  });
+}
+
+async function getTorboxTorrentById(
+  torboxApiKey: string,
+  torrentId: number
+): Promise<TorboxTorrent | undefined> {
+  const torrentInfo =
+    await window.electronAPI.app.axios<TorboxTorrentListResponse>({
+      url: `${BASE_URL}/api/torrents/mylist?bypass_cache=true`,
+      method: 'get',
+      headers: {
+        Authorization: `Bearer ${torboxApiKey}`,
+      },
+    });
+
+  if (!torrentInfo.data.success) {
+    return undefined;
+  }
+
+  return torrentInfo.data.data.find((torrent) => torrent.id === torrentId);
+}
 
 export class TorboxService extends BaseService {
   readonly types = ['torbox-magnet', 'torbox-torrent'];
@@ -204,10 +272,11 @@ export class TorboxService extends BaseService {
       // -- STEP 3: WAIT FOR THE TORRENT TO BE READY  --
       // insert into the downloadItems array the temp id
       const tempId = this.queueRequestDownload(result, appID, 'torbox');
+      let readyTorrent: TorboxTorrent | undefined;
 
       // If we already have a torrent_id, use it; otherwise poll for it
       if (!finalTorrentId) {
-        const torrentGrabber = await new Promise<TorboxTorrent | undefined>(
+        readyTorrent = await new Promise<TorboxTorrent | undefined>(
           (resolve) => {
             const startTime = Date.now();
             const timeoutMs = 650 * 1000; // 650 seconds
@@ -269,11 +338,73 @@ export class TorboxService extends BaseService {
           }
         );
 
-        finalTorrentId = torrentGrabber?.id;
+        finalTorrentId = readyTorrent?.id;
+      } else {
+        readyTorrent = await getTorboxTorrentById(torboxApiKey, finalTorrentId);
       }
 
       if (finalTorrentId) {
         // -- STEP 4: DOWNLOAD THE TORRENT --
+        const torboxFiles =
+          readyTorrent?.files?.filter(
+            (file) => Number.isFinite(file.id) && file.name?.trim()
+          ) ?? [];
+
+        if (torboxFiles.length > 0) {
+          const safeName = sanitizePathSegment(result.name);
+          const safePath = getDownloadPath() + '/' + safeName + '/';
+          const relativePaths = dedupeRelativePaths(
+            torboxFiles.map((file, index) =>
+              sanitizeRelativePath(file.name, `torbox-file-${index + 1}`)
+            )
+          );
+          const downloadJobs = torboxFiles.map((file, index) => {
+            const url = new URL(`${BASE_URL}/api/torrents/requestdl`);
+            url.searchParams.set('token', torboxApiKey);
+            url.searchParams.set('torrent_id', finalTorrentId.toString());
+            url.searchParams.set('file_id', file.id.toString());
+            url.searchParams.set('redirect', 'true');
+            url.searchParams.set('append_name', 'true');
+
+            return {
+              link: url.toString(),
+              path: safePath + relativePaths[index],
+              headers: {
+                'OGI-Parallel-Limit': '1',
+              },
+            };
+          });
+
+          const { flush } = listenUntilDownloadReady();
+          const downloadID = await window.electronAPI.ddl.download(downloadJobs);
+          const updatedState = flush();
+          if (downloadID === null) {
+            currentDownloads.update((downloads) => {
+              return downloads.filter((download) => download.id !== tempId);
+            });
+            throw new Error('Failed to download the torrent.');
+          }
+
+          updateDownloadStatus(tempId, {
+            id: downloadID,
+            status: 'downloading',
+            usedDebridService: 'torbox',
+            appID,
+            downloadPath:
+              relativePaths.length === 1 ? safePath + relativePaths[0] : safePath,
+            queuePosition: updatedState[downloadID]?.queuePosition,
+            files: relativePaths.map((name, index) => ({
+              name,
+              downloadURL: downloadJobs[index].link,
+              headers: downloadJobs[index].headers,
+            })),
+            downloadURL: downloadJobs[0]?.link,
+            originalDownloadURL: result.downloadURL,
+          });
+          return;
+        }
+
+        // Fall back to the legacy TorBox ZIP path when file metadata is missing.
         const url = new URL(`${BASE_URL}/api/torrents/requestdl`);
         url.searchParams.set('token', torboxApiKey);
         url.searchParams.set('torrent_id', finalTorrentId.toString());

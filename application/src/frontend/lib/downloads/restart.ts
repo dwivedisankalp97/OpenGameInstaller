@@ -18,6 +18,17 @@ interface PausedDownloadState {
   files?: any[];
 }
 
+function sanitizeRelativeDownloadPath(path: string, fallback: string): string {
+  const segments = path
+    .replace(/[/\\]+/g, '/')
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment && segment !== '.' && segment !== '..')
+    .map((segment, index) => sanitizePathSegment(segment, `${fallback}-${index}`));
+
+  return segments.join('/') || sanitizePathSegment(fallback);
+}
+
 async function restartDirectDownload(
   download: DownloadStatusAndInfo
 ): Promise<string> {
@@ -37,7 +48,9 @@ async function restartDirectDownload(
   }[] = [];
 
   const downloadFiles =
-    download.downloadType === 'direct' ? download.files : undefined;
+    download.downloadType === 'direct' || download.usedDebridService
+      ? download.files
+      : undefined;
   const safeDownloadName = sanitizePathSegment(download.name);
   if (downloadFiles && downloadFiles.length > 0) {
     // Multi-part download
@@ -53,7 +66,7 @@ async function restartDirectDownload(
           '/' +
           safeDownloadName +
           '/' +
-          sanitizePathSegment(file.name),
+          sanitizeRelativeDownloadPath(file.name, 'download-file'),
         headers: file.headers,
       })
     );
