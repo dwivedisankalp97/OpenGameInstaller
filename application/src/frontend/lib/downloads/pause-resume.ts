@@ -67,7 +67,7 @@ async function enqueueRemainingPausedDownloads(
           ? itemDownloadURL || latest.originalDownloadURL
           : latest.originalDownloadURL || itemDownloadURL;
         const hasFiles =
-          latest.downloadType === 'direct' &&
+          (latest.downloadType === 'direct' || !!latest.usedDebridService) &&
           Array.isArray(latest.files) &&
           latest.files.length > 0;
         if (!effectiveUrl && !hasFiles) {
@@ -79,7 +79,10 @@ async function enqueueRemainingPausedDownloads(
           downloadInfo: { ...latest },
           pausedAt: Date.now(),
           originalDownloadURL: latest.originalDownloadURL || itemDownloadURL,
-          files: latest.downloadType === 'direct' ? latest.files : undefined,
+          files:
+            latest.downloadType === 'direct' || latest.usedDebridService
+              ? latest.files
+              : undefined,
         };
         pausedStates.set(latest.id, state);
         // Restart to join the Electron queue; this will mark as 'downloading' and assign queue positions
@@ -122,7 +125,10 @@ export async function pauseDownload(downloadId: string): Promise<boolean> {
         download.downloadType === 'magnet'
           ? download.downloadURL
           : undefined),
-      files: download.downloadType === 'direct' ? download.files : undefined,
+      files:
+        download.downloadType === 'direct' || download.usedDebridService
+          ? download.files
+          : undefined,
     };
 
     pausedDownloadStates.set(downloadId, pausedState);
@@ -218,7 +224,10 @@ export async function resumeDownload(downloadId: string): Promise<boolean> {
           fallback.downloadType === 'magnet'
             ? fallback.downloadURL
             : undefined),
-        files: fallback.downloadType === 'direct' ? fallback.files : undefined,
+        files:
+          fallback.downloadType === 'direct' || fallback.usedDebridService
+            ? fallback.files
+            : undefined,
       };
       pausedDownloadStates.set(downloadId, pausedState);
     }
