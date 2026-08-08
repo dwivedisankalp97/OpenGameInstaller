@@ -1,6 +1,12 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addonProtocol, type ServerCommandPack } from '../../connection/lib/protocol';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import {
+  addonProtocol,
+  type ServerCommandPack,
+} from '../../connection/lib/protocol';
+
+const logger = createLogger(LOGGER_PREFIXES.addonServer);
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const packageRoot = join(scriptDir, '..');
@@ -29,10 +35,15 @@ import type {
   AddonClientToServerWebsocketMessage,
   AddonServerToClientWebsocketMessage,
 } from '@ogi-sdk/connect';
+import type { NetworkError, ValidationError } from '@ogi-sdk/errors';
+import type { Effect } from 'effect';
 
 type SendEventProxyMethod<Event extends AddonServerToClientEventName> = (
   ...args: AddonServerToClientEventArgs[Event]
-) => Promise<AddonClientToServerWebsocketMessage>;
+) => Effect.Effect<
+  AddonClientToServerWebsocketMessage,
+  NetworkError | ValidationError
+>;
 
 type CamelCaseEvent<Event extends string> =
   Event extends \`\${infer Head}-\${infer Tail}\`
@@ -90,4 +101,11 @@ export const buildEventMessage = <Event extends AddonServerToClientEventName>(
 `;
 
 await Bun.write(outputPath, generated);
-console.log(`Generated ${outputPath}`);
+const format = Bun.spawn(['bunx', 'biome', 'check', '--write', outputPath], {
+  stdout: 'inherit',
+  stderr: 'inherit',
+});
+if ((await format.exited) !== 0) {
+  throw new Error(`Failed to format ${outputPath}`);
+}
+logger.sync.info(`Generated ${outputPath}`);

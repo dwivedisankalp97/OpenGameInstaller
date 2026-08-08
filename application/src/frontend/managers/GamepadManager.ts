@@ -1,3 +1,10 @@
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
+import { runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { electronRpc } from '@/frontend/lib/electron-rpc';
+
+const logger = createLogger(LOGGER_PREFIXES.frontend);
+
 const FOCUSABLE_SELECTOR =
   'button, [role="button"], a, input, select, textarea, [tabindex]:not([tabindex="-1"])';
 
@@ -67,7 +74,7 @@ export class GamepadNavigator {
     document.addEventListener('focusin', this.boundExternalFocusHandler);
     document.addEventListener('pointerdown', this.boundPointerDownHandler);
     document.addEventListener('keydown', this.boundKeyboardNavHandler);
-    console.log('GamepadManager initialized');
+    logger.sync.info('GamepadManager initialized');
   }
 
   setInputMode(mode: 'gamepad' | 'pointer') {
@@ -726,25 +733,30 @@ export class GamepadNavigator {
     this.allowProgrammaticTextFocus();
     element.focus();
 
-    try {
-      // Try to open Steam keyboard overlay
-      // The keyboard injects text directly into the focused input
-      const opened = await window.electronAPI.app.openSteamKeyboard({
-        x: 0,
-        y: 0,
-        width: 500,
-        height: 500,
-      });
-
-      if (!opened) {
-        // Steam keyboard not available (not on Steam Deck/Big Picture)
-        // Element is already focused for manual input
-        console.log('Steam keyboard not available, element focused for input');
-      }
-    } catch (error) {
-      // Steam keyboard not available, element is already focused
-      console.log('Steam keyboard error, focusing input instead:', error);
-    }
+    await runFrontendEffect(
+      electronRpc.app
+        .openSteamKeyboard({
+          x: 0,
+          y: 0,
+          width: 500,
+          height: 500,
+        })
+        .pipe(
+          Effect.tap((opened) =>
+            Effect.sync(() => {
+              if (!opened) {
+                // Steam keyboard is unavailable, but the input is already focused.
+                logger.sync.info(
+                  'Steam keyboard not available, element focused for input'
+                );
+              }
+            })
+          ),
+          Effect.catchAll((error) =>
+            logger.info('Steam keyboard error, focusing input instead:', error)
+          )
+        )
+    );
   }
 
   goBack() {

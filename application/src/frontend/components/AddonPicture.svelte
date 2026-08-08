@@ -1,19 +1,29 @@
 <script lang="ts">
-  let { addonId, class: className }: { addonId: string; class?: string } =
-    $props();
-  let image = $state<string | undefined>(undefined);
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { electronRpc } from '@/frontend/lib/electron-rpc';
 
-  $effect(() => {
-    // Reset image when addonId changes
-    image = undefined;
+const logger = createLogger(LOGGER_PREFIXES.frontend);
 
-    console.log('Getting addon icon for: ' + addonId);
-    window.electronAPI.app.getAddonIcon(addonId).then(async (iconPath) => {
+let { addonId, class: className }: { addonId: string; class?: string } =
+  $props();
+let image = $state<string | undefined>(undefined);
+
+$effect(() => {
+  // Reset image when addonId changes
+  image = undefined;
+
+  logger.sync.info('Getting addon icon for: ' + addonId);
+  runFrontendEffect(electronRpc.app.getAddonIcon(addonId)).then(
+    async (iconPath) => {
       if (iconPath) {
-        image = await window.electronAPI.app.getLocalImage(iconPath);
+        image =
+          (await runFrontendEffect(electronRpc.app.getLocalImage(iconPath))) ??
+          undefined;
       }
-    });
-  });
+    }
+  );
+});
 </script>
 
 <div class={className}>

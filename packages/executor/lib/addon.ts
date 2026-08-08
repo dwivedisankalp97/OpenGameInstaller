@@ -1,92 +1,94 @@
-import { ChildProcess, execFileSync, spawn } from 'child_process';
-import { readFileSync } from 'fs';
-import { readFile } from 'fs/promises';
-import { join } from 'path';
+import type { ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { join } from 'node:path';
+import { AddonError, FileSystemError, ValidationError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Deferred, Effect, Exit, Schema, Scope } from 'effect';
 import parseArgsStringToArgv from 'string-argv';
-import z from 'zod';
 import { AddonSetup } from '@/addon-setup';
+import { Git } from './git';
 
-export type AddonConfig = {
-  port: number;
-  secret: string;
-  path: string;
-  name: string;
-  scripts?: z.infer<typeof AddonFileConfigurationSchema>['scripts'];
-};
+const logger = createLogger(LOGGER_PREFIXES.executor);
 
-export const AddonFileConfigurationSchema = z.object({
-  author: z.string(),
-  scripts: z.object({
-    setup: z.string().optional(),
-    run: z.string(),
-    preSetup: z.string().optional(),
-    postSetup: z.string().optional(),
+export const AddonFileConfigurationSchema = Schema.Struct({
+  author: Schema.String,
+  scripts: Schema.Struct({
+    setup: Schema.optional(Schema.String),
+    run: Schema.String,
+    preSetup: Schema.optional(Schema.String),
+    postSetup: Schema.optional(Schema.String),
   }),
 });
 
-export type AddonFileConfiguration = z.infer<
+export type AddonFileConfiguration = Schema.Schema.Type<
   typeof AddonFileConfigurationSchema
 >;
 
+export type AddonConfig = {
+  readonly port: number;
+  readonly secret: string;
+  readonly path: string;
+  readonly name: string;
+  scripts: AddonFileConfiguration['scripts'];
+};
+
+export type ScriptSpawnCommand = {
+  readonly command: string;
+  readonly args: string[];
+};
+
+type AddonLifecycleError = AddonError | FileSystemError | ValidationError;
+
+/** Effect-based addon process lifecycle. */
 export class Addon {
-  public config: AddonConfig;
-  private process: ChildProcess | null = null;
-  private abort = new AbortController();
-  public setup: AddonSetup;
+  public readonly setup: AddonSetup;
+  private childProcess: ChildProcess | null = null;
+  private processScope: Scope.CloseableScope | null = null;
 
-  constructor(config: AddonConfig) {
-    this.config = config;
-    this.setup = new AddonSetup(this);
+  constructor(public readonly config: AddonConfig) {
+    this.setup = new AddonSetup(config);
   }
 
-  public static getBunPath(): string {
+  public static readonly Git = Git;
+  public static readonly Setup = AddonSetup;
+
+  public static getBunPath(): Effect.Effect<string, AddonError> {
     if (process.platform === 'win32') {
-      return join(process.env.USERPROFILE || '', '.bun', 'bin', 'bun.exe');
-    } else {
-      return join(process.env.HOME || '', '.bun', 'bin', 'bun');
+      return Effect.succeed(
+        join(process.env.USERPROFILE || '', '.bun', 'bin', 'bun.exe')
+      );
     }
-  }
 
-  public loadAddonConfig(
-    path: string
-  ): z.infer<typeof AddonFileConfigurationSchema> {
-    const addonConfig = readFileSync(join(path, 'addon.json'), 'utf-8');
-    return AddonFileConfigurationSchema.parse(addonConfig);
-  }
-
-  public static intoExecutor(fullCommand: string): string {
-    fullCommand = this.withWindowsBunInstallDefaults(fullCommand);
-    // turn any 'bun' from the line command into the full path to bun
-    fullCommand = fullCommand.replace(
-      /^(\.?[\\/]?bun(?:.exe)?)\b/,
-      `"${this.getBunPath()}"`
+    return Effect.try({
+      try: () => execFileSync('which', ['bun'], { encoding: 'utf-8' }).trim(),
+      catch: () =>
+        new AddonError({ message: 'Unable to find bun through which' }),
+    }).pipe(
+      Effect.filterOrFail(
+        (path) => path.length > 0,
+        () => new AddonError({ message: 'which returned an empty bun path' })
+      ),
+      Effect.catchAll(() =>
+        Effect.succeed(join(process.env.HOME || '', '.bun', 'bin', 'bun'))
+      )
     );
-    return fullCommand;
   }
 
-  private static withWindowsBunInstallDefaults(fullCommand: string): string {
-    if (process.platform !== 'win32') {
-      return fullCommand;
-    }
+  public static intoExecutor(
+    fullCommand: string
+  ): Effect.Effect<string, AddonError> {
+    return Effect.gen(function* () {
+      const bunPath = yield* Addon.getBunPath();
+      return fullCommand.replace(/^(\.?[\\/]?bun(?:.exe)?)\b/, `"${bunPath}"`);
+    });
+  }
 
-    const match = fullCommand.match(
-      /^(\s*\.?[\\/]?bun(?:\.exe)?\s+(?:install|i)\b)(.*)$/i
+  private static intoPowerShellScript(
+    fullCommand: string
+  ): Effect.Effect<string, AddonError> {
+    return Addon.intoExecutor(fullCommand).pipe(
+      Effect.map((command) => command.replace(/^"([^"]+)"/, '& "$1"'))
     );
-    if (!match) {
-      return fullCommand;
-    }
-
-    const rest = match[2] ?? '';
-    if (/(^|\s)--backend(?:=|\s)/.test(rest)) {
-      return fullCommand;
-    }
-
-    return `${match[1]} --backend=copyfile${rest}`;
-  }
-
-  private static intoPowerShellScript(fullCommand: string): string {
-    // PowerShell requires `&` to invoke a quoted executable path.
-    return this.intoExecutor(fullCommand).replace(/^"([^"]+)"/, '& "$1"');
   }
 
   public static getPowerShellExecutable(): string {
@@ -100,117 +102,210 @@ export class Addon {
   public static getScriptSpawnCommand(
     script: string,
     extraArgs: string[] = []
-  ): { command: string; args: string[] } {
-    if (process.platform === 'win32') {
-      const command = [
-        this.intoPowerShellScript(script),
-        ...extraArgs.map((arg) => this.quotePowerShellArgument(arg)),
-      ].join(' ');
+  ): Effect.Effect<ScriptSpawnCommand, AddonError | ValidationError> {
+    return Effect.gen(function* () {
+      if (process.platform === 'win32') {
+        const scriptCommand = yield* Addon.intoPowerShellScript(script);
+        const command = [
+          scriptCommand,
+          ...extraArgs.map(Addon.quotePowerShellArgument),
+        ].join(' ');
+        return {
+          command: Addon.getPowerShellExecutable(),
+          args: [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-Command',
+            command,
+          ],
+        };
+      }
 
-      return {
-        command: this.getPowerShellExecutable(),
-        args: [
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-Command',
-          command,
-        ],
-      };
-    }
-
-    const [command, ...args] = parseArgsStringToArgv(this.intoExecutor(script));
-    return { command: command!, args: [...args, ...extraArgs] };
-  }
-
-  public start(): void {
-    if (!this.config.scripts?.run) {
-      // load the addon config
-      const addonConfig = this.loadAddonConfig(this.config.path);
-      this.config.scripts = addonConfig.scripts;
-    }
-
-    const { command, args } = Addon.getScriptSpawnCommand(
-      this.config.scripts.run,
-      [
-        '--addonPort=' + this.config.port.toString(),
-        '--addonSecret=' + this.config.secret,
-      ]
-    );
-    const child = spawn(command, args, {
-      cwd: this.config.path,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      signal: this.abort.signal,
-    });
-
-    // register the stdout and stderr to the console
-
-    child.stdout?.on('data', (data) => {
-      console.log(`[${this.config.name}] ${data.toString()}`);
-    });
-    child.stderr?.on('data', (data) => {
-      console.error(`[${this.config.name}] ${data.toString()}`);
-    });
-
-    child.on('error', (error) => {
-      console.error(`[${this.config.name}] ${error}`);
-    });
-
-    child.on('exit', (code, signal) => {
-      console.log(
-        `[${this.config.name}] Exited with code ${code} and signal ${signal}`
-      );
-      if (code !== 0) {
-        console.error(
-          `[${this.config.name}] Exited with code ${code} and signal ${signal}`
+      const executableCommand = yield* Addon.intoExecutor(script);
+      const parsed = yield* Effect.try({
+        try: () => parseArgsStringToArgv(executableCommand),
+        catch: (cause) =>
+          new ValidationError({
+            message: `Unable to parse addon command: ${String(cause)}`,
+          }),
+      });
+      const [command, ...args] = parsed;
+      if (!command) {
+        return yield* Effect.fail(
+          new ValidationError({ message: 'Addon command is empty' })
         );
       }
+      return { command, args: [...args, ...extraArgs] };
+    });
+  }
+
+  private spawnProcess(
+    command: string,
+    args: string[]
+  ): Effect.Effect<ChildProcess, AddonError> {
+    return Effect.try({
+      try: () =>
+        spawn(command, args, {
+          cwd: this.config.path,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }),
+      catch: (cause) =>
+        new AddonError({
+          addonName: this.config.name,
+          message: `Unable to start addon: ${String(cause)}`,
+        }),
+    });
+  }
+
+  private stopProcess(child: ChildProcess): Effect.Effect<void, AddonError> {
+    const killChild = Effect.try({
+      try: () => void child.kill(),
+      catch: (cause) =>
+        new AddonError({
+          addonName: this.config.name,
+          message: `Unable to stop addon: ${String(cause)}`,
+        }),
     });
 
-    this.process = child;
+    if (process.platform !== 'win32' || !child.pid) return killChild;
+    return Effect.async<void, AddonError>((resume) => {
+      execFile(
+        'taskkill.exe',
+        ['/pid', String(child.pid), '/T', '/F'],
+        (cause) =>
+          resume(
+            cause
+              ? Effect.fail(
+                  new AddonError({
+                    addonName: this.config.name,
+                    message: `Unable to terminate addon process tree: ${String(cause)}`,
+                  })
+                )
+              : Effect.void
+          )
+      );
+    }).pipe(Effect.catchAll(() => killChild));
+  }
+
+  private monitorProcess(child: ChildProcess): Effect.Effect<void, AddonError> {
+    const name = this.config.name;
+    return Effect.async<void, AddonError>((resume) => {
+      let settled = false;
+      const onStdout = (data: Buffer): void =>
+        logger.sync.info(`[${name}] ${data}`);
+      const onStderr = (data: Buffer): void =>
+        logger.sync.error(`[${name}] ${data}`);
+      const cleanup = (): void => {
+        child.stdout?.off('data', onStdout);
+        child.stderr?.off('data', onStderr);
+        child.off('error', onError);
+        child.off('exit', onExit);
+      };
+      const finish = (effect: Effect.Effect<void, AddonError>): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resume(effect);
+      };
+      const onError = (cause: Error): void =>
+        finish(
+          Effect.fail(
+            new AddonError({
+              addonName: name,
+              message: `Addon process failed: ${String(cause)}`,
+            })
+          )
+        );
+      const onExit = (
+        code: number | null,
+        signal: NodeJS.Signals | null
+      ): void => {
+        const message = `[${name}] Exited with code ${code} and signal ${signal}`;
+        finish(code === 0 ? logger.info(message) : logger.error(message));
+      };
+
+      child.stdout?.on('data', onStdout);
+      child.stderr?.on('data', onStderr);
+      child.once('error', onError);
+      child.once('exit', onExit);
+      return Effect.sync(cleanup);
+    });
+  }
+
+  public start(): Effect.Effect<void, AddonLifecycleError> {
+    return Effect.gen(this, function* () {
+      if (this.processScope) yield* this.stop();
+      if (!this.config.scripts?.run) {
+        const addonConfig = yield* AddonSetup.loadAddonConfig(this.config.path);
+        this.config.scripts = addonConfig.scripts;
+      }
+
+      const { command, args } = yield* Addon.getScriptSpawnCommand(
+        this.config.scripts.run,
+        [
+          `--addonPort=${this.config.port}`,
+          `--addonSecret=${this.config.secret}`,
+        ]
+      );
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(this, function* () {
+          const scope = yield* Scope.make();
+          const child = yield* Effect.gen(this, function* () {
+            const started = yield* Deferred.make<ChildProcess, AddonError>();
+            const lifecycle = Effect.acquireUseRelease(
+              this.spawnProcess(command, args),
+              (child) =>
+                Effect.sync(() => {
+                  this.childProcess = child;
+                }).pipe(
+                  Effect.zipRight(Deferred.succeed(started, child)),
+                  Effect.zipRight(this.monitorProcess(child))
+                ),
+              (child) => this.stopProcess(child).pipe(Effect.ignore)
+            ).pipe(
+              Effect.tapError((error) => Deferred.fail(started, error)),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  this.childProcess = null;
+                })
+              )
+            );
+            yield* Effect.forkIn(Effect.interruptible(lifecycle), scope);
+            return yield* restore(Deferred.await(started));
+          }).pipe(
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, exit)
+            )
+          );
+          this.processScope = scope;
+        })
+      );
+    });
   }
 
   public getChildProcess(): ChildProcess | null {
-    return this.process;
+    return this.childProcess;
   }
 
-  public stop(): void {
-    const child = this.process;
-    if (!child) {
-      return;
-    }
+  public stop(): Effect.Effect<void, AddonError> {
+    return Effect.suspend(() => {
+      const scope = this.processScope;
+      if (!scope) return Effect.void;
 
-    this.abort.abort();
-
-    if (process.platform === 'win32' && child.pid) {
-      try {
-        // Windows keeps directories locked while descendant processes have them
-        // as cwd or have files open. `ChildProcess.kill()` only targets the
-        // direct child, so terminate the whole tree before addon update/delete.
-        execFileSync('taskkill.exe', [
-          '/pid',
-          child.pid.toString(),
-          '/T',
-          '/F',
-        ]);
-      } catch (error) {
-        console.error(
-          `[${this.config.name}] Failed to terminate process tree:`,
-          error
-        );
-        child.kill();
-      }
-    } else {
-      child.kill();
-    }
-
-    this.process = null;
-    this.abort = new AbortController();
+      return Scope.close(scope, Exit.void).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            this.childProcess = null;
+            this.processScope = null;
+          })
+        )
+      );
+    });
   }
 
-  public restart(): void {
-    this.stop();
-    this.start();
+  public restart(): Effect.Effect<void, AddonLifecycleError> {
+    return this.stop().pipe(Effect.zipRight(this.start()));
   }
 }

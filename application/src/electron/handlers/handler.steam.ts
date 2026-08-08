@@ -1,125 +1,224 @@
-/**
- * Steam-related IPC handlers
- * Updated to support UMU shortcuts and --game-id launch
- */
-import { ipcMain } from 'electron';
-import { exec, spawn } from 'child_process';
-import * as fs from 'fs';
-import { join } from 'path';
+import { execFile } from 'node:child_process';
+import * as fs from 'node:fs';
+import { join } from 'node:path';
 import {
-  isLinux,
-  getHomeDir,
-  getProtonPrefixPath,
-  getOgiExecutablePath,
-} from '@/electron/handlers/helpers.app/platform.js';
+  FileSystemError,
+  formatError,
+  ipcBoundary,
+  SteamRunningError,
+} from '@ogi-sdk/errors';
+import { Effect, Layer } from 'effect';
+import { type BrowserWindow, dialog } from 'electron';
 import {
-  getSteamAppIdWithFallback,
-  getNonSteamGameAppID,
-  getVersionedGameName,
-  addGameToSteam,
-} from '@/electron/handlers/helpers.app/steam.js';
-import {
-  loadLibraryInfo,
-  saveLibraryInfo,
   ensureLibraryDir,
+  loadLibraryInfo,
 } from '@/electron/handlers/helpers.app/library.js';
 import { generateNotificationId } from '@/electron/handlers/helpers.app/notifications.js';
+import {
+  getCurrentUsername,
+  getHomeDir,
+  getOgiExecutablePath,
+  getProtonPrefixPath,
+  isLinux,
+} from '@/electron/handlers/helpers.app/platform.js';
+import {
+  type SteamMutationOptions,
+  type SteamMutationResult,
+  SteamService,
+  type SteamServiceError,
+  SteamServiceLive,
+  type SteamShortcutLookup,
+} from '@/electron/handlers/helpers.app/steam.js';
+import { SteamRepositoryLive } from '@/electron/lib/steam-installation.js';
+import {
+  getSteamCommandCandidates,
+  type SteamInstallationKind,
+  SteamProcessLive,
+} from '@/electron/lib/steam-process.js';
+import { getNonSteamLaunchId } from '@/electron/lib/steam-shortcuts.js';
 import { sendNotification } from '@/electron/main.js';
+import { ipcProcedure, router } from '@/electron/rpc/router-core.js';
+import { ElectronRpc } from '@/lib/electron-rpc.js';
 
-/**
- * Add a UMU game to Steam using OGI wrapper launches.
- */
-export async function addUmuGameToSteam(params: {
-  appID: number;
-  name: string;
-  version?: string;
-}): Promise<{ success: boolean; error?: string; steamAppId?: number }> {
-  if (!isLinux()) {
-    return { success: false, error: 'Only available on Linux' };
-  }
+export type SteamOperationResult =
+  | SteamMutationResult
+  | { status: 'cancelled'; message: string };
 
-  const appInfo = loadLibraryInfo(params.appID);
-  if (!appInfo || !appInfo.umu) {
-    return { success: false, error: 'Game is not configured for UMU mode' };
-  }
+const SteamLive = SteamServiceLive.pipe(
+  Layer.provide(Layer.merge(SteamRepositoryLive(), SteamProcessLive))
+);
 
-  const result = await addGameToSteam({
-    name: params.name,
-    version: params.version,
-    launchExecutable: appInfo.launchExecutable,
-    cwd: appInfo.cwd,
-    // %command% is intentionally the only thing in the wrapper command.
-    wrapperCommand: '%command%',
-    appID: params.appID,
-    compatibilityTool: 'proton_experimental',
-  });
+const provideSteam = <A, E>(effect: Effect.Effect<A, E, SteamService>) =>
+  effect.pipe(Effect.provide(SteamLive));
 
-  if (!result) {
-    return { success: false, error: 'Failed to add game to Steam' };
-  }
-
-  // Get the Steam app ID (try versioned shortcut name first, then plain name)
-  const { success, appId: steamAppId } = await getSteamAppIdWithFallback(
-    params.name,
-    params.version,
-    'addGameToSteam'
+export const getSteamShortcutForGame = (
+  appID: number,
+  oldSteamAppId?: number
+): Effect.Effect<SteamShortcutLookup, SteamServiceError> =>
+  provideSteam(
+    Effect.gen(function* () {
+      return yield* (yield* SteamService).lookup(appID, oldSteamAppId);
+    })
   );
 
-  if (!success || !steamAppId) {
-    return { success: true }; // Game was added but we couldn't get the ID
-  }
+export const getSteamAppIdForGame = (appID: number, oldSteamAppId?: number) =>
+  getSteamShortcutForGame(appID, oldSteamAppId).pipe(
+    Effect.map((shortcut) => shortcut.appId)
+  );
 
-  return { success: true, steamAppId };
+export const findSteamShortcutForGame = (
+  appID: number,
+  oldSteamAppId?: number
+) =>
+  getSteamShortcutForGame(appID, oldSteamAppId).pipe(
+    Effect.catchTags({
+      SteamNotFoundError: () => Effect.succeed(undefined),
+      SteamUserNotFoundError: () => Effect.succeed(undefined),
+      SteamShortcutNotFoundError: () => Effect.succeed(undefined),
+    })
+  );
+
+export const findSteamAppIdForGame = (appID: number, oldSteamAppId?: number) =>
+  findSteamShortcutForGame(appID, oldSteamAppId).pipe(
+    Effect.map((shortcut) => shortcut?.appId)
+  );
+
+const confirmSteamClose = (
+  mainWindow: BrowserWindow,
+  operation: 'add' | 'remove'
+): Effect.Effect<boolean, FileSystemError> =>
+  Effect.tryPromise({
+    try: async () => {
+      const result = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: 'Steam must close briefly',
+        message: `Steam is running and must close before OpenGameInstaller can ${operation} this shortcut safely.`,
+        detail:
+          'OpenGameInstaller will wait for Steam to exit, update shortcuts.vdf, and restart Steam automatically.',
+        buttons: ['Cancel', 'Close Steam and Continue'],
+        defaultId: 1,
+        cancelId: 0,
+        noLink: true,
+      });
+      return result.response === 1;
+    },
+    catch: (cause) =>
+      new FileSystemError({
+        message: 'Could not display the Steam shutdown confirmation',
+        cause,
+      }),
+  });
+
+export const runSteamMutationWithConfirmation = (
+  mainWindow: BrowserWindow,
+  operation: 'add' | 'remove',
+  options: SteamMutationOptions
+): Effect.Effect<SteamOperationResult, SteamServiceError | FileSystemError> =>
+  Effect.gen(function* () {
+    const service = yield* SteamService;
+    const initial = yield* Effect.either(service[operation](options));
+    if (initial._tag === 'Right') return initial.right;
+    if (!(initial.left instanceof SteamRunningError)) {
+      return yield* Effect.fail(initial.left);
+    }
+    const confirmed = yield* confirmSteamClose(mainWindow, operation);
+    if (!confirmed) {
+      return {
+        status: 'cancelled' as const,
+        message: 'Steam shortcut update cancelled; no files were changed.',
+      };
+    }
+    return yield* service[operation]({
+      ...options,
+      allowSteamShutdown: true,
+    });
+  }).pipe(provideSteam);
+
+export function addUmuGameToSteam(
+  mainWindow: BrowserWindow,
+  params: { appID: number; oldSteamAppId?: number }
+): Effect.Effect<SteamOperationResult, SteamServiceError | FileSystemError> {
+  return runSteamMutationWithConfirmation(mainWindow, 'add', params);
 }
 
-/**
- * Launch a Steam game by app ID via xdg-open. Returns a Promise with
- * { success, shortcutId?, error? } for use by both UMU and legacy launch paths.
- */
-function launchViaSteam(appId: number): Promise<{
-  success: boolean;
-  shortcutId?: number;
-  error?: string;
-}> {
-  return new Promise((resolve) => {
-    exec(`xdg-open steam://rungameid/${appId}`, (error) => {
-      if (error) {
-        console.error('[steam] Failed to launch app via Steam:', error);
-        resolve({ success: false, error: error.message });
-      } else {
-        console.log('[steam] Steam app launch command executed');
-        resolve({ success: true, shortcutId: appId });
-      }
-    });
+export function addDeckGameToSteam(
+  mainWindow: BrowserWindow,
+  appID: number
+): Effect.Effect<void, SteamServiceError | FileSystemError> {
+  if (!isLinux() || getCurrentUsername()?.toLowerCase() !== 'deck') {
+    return Effect.void;
+  }
+
+  return Effect.gen(function* () {
+    const result = yield* addUmuGameToSteam(mainWindow, { appID });
+    if (result.status === 'cancelled') {
+      sendNotification({
+        message:
+          'Steam shortcut setup was cancelled. Add the game to Steam later from its configuration page.',
+        id: generateNotificationId(),
+        type: 'info',
+      });
+    } else if (result.warning) {
+      sendNotification({
+        message: result.warning,
+        id: generateNotificationId(),
+        type: 'warning',
+      });
+    }
   });
 }
 
-/**
- * Create a .desktop entry for Steam shortcut that launches OGI with --game-id
- * This is an alternative to steamtinkerlaunch
- */
-export async function createSteamShortcutDesktop(params: {
+const launchViaSteam = (
+  appId: number,
+  installation: SteamInstallationKind
+): Effect.Effect<{ status: 'success'; shortcutId: number }, FileSystemError> =>
+  Effect.async((resume) => {
+    const launchId = getNonSteamLaunchId(appId);
+    const url = `steam://rungameid/${launchId}`;
+    const [candidate] = getSteamCommandCandidates([url], installation);
+    const child = execFile(
+      candidate.command,
+      candidate.args,
+      { timeout: 15_000 },
+      (cause) => {
+        if (cause) {
+          resume(
+            Effect.fail(
+              new FileSystemError({
+                message: `Failed to launch the ${installation} Steam shortcut`,
+                cause,
+              })
+            )
+          );
+        } else {
+          resume(Effect.succeed({ status: 'success', shortcutId: appId }));
+        }
+      }
+    );
+    return Effect.sync(() => child.kill());
+  });
+
+export function createSteamShortcutDesktop(params: {
   appID: number;
   name: string;
   version?: string;
-}): Promise<{ success: boolean; error?: string }> {
+}): Effect.Effect<{ status: 'success' }, FileSystemError> {
   if (!isLinux()) {
-    return { success: false, error: 'Only available on Linux' };
+    return Effect.fail(
+      new FileSystemError({ message: 'Only available on Linux' })
+    );
   }
-
   const homeDir = getHomeDir();
   if (!homeDir) {
-    return { success: false, error: 'Home directory not found' };
+    return Effect.fail(
+      new FileSystemError({ message: 'Home directory not found' })
+    );
   }
-
-  const versionedGameName = getVersionedGameName(params.name, params.version);
-  const sanitizedGameName = versionedGameName
-    .replace(/[\r\n\x00-\x1F=]/g, ' ')
+  const sanitizedGameName = params.name
+    .replace(new RegExp('[\\r\\n\\x00-\\x1F=]', 'g'), ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const ogiPath = getOgiExecutablePath();
-
-  // Create .desktop file for Steam
   const desktopEntry = `[Desktop Entry]
 Name=${sanitizedGameName}
 Exec="${ogiPath}" --game-id=${params.appID}
@@ -127,451 +226,217 @@ Type=Application
 Categories=Game;
 Icon=steam_icon_${params.appID}
 `;
-
-  try {
-    const desktopDir = join(homeDir, '.local', 'share', 'applications');
-    if (!fs.existsSync(desktopDir)) {
+  return Effect.try({
+    try: () => {
+      const desktopDir = join(homeDir, '.local', 'share', 'applications');
       fs.mkdirSync(desktopDir, { recursive: true });
-    }
-
-    const desktopFile = join(desktopDir, `ogi-${params.appID}.desktop`);
-    fs.writeFileSync(desktopFile, desktopEntry);
-    fs.chmodSync(desktopFile, '755');
-
-    return { success: true };
-  } catch (error) {
-    console.error('[steam] Failed to create desktop entry:', error);
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
+      const desktopFile = join(desktopDir, `ogi-${params.appID}.desktop`);
+      fs.writeFileSync(desktopFile, desktopEntry);
+      fs.chmodSync(desktopFile, '755');
+      return { status: 'success' as const };
+    },
+    catch: (cause) =>
+      new FileSystemError({
+        message: 'Could not create the Steam desktop shortcut',
+        cause,
+      }),
+  });
 }
 
-export function registerSteamHandlers() {
-  // Get Steam app ID (legacy - for backward compatibility)
-  ipcMain.handle(
-    'app:get-steam-app-id',
-    async (
-      _,
-      appID: number
-    ): Promise<{ success: boolean; appId?: number; error?: string }> => {
-      if (!isLinux()) {
-        return { success: false, error: 'Only available on Linux' };
-      }
-
-      const appInfo = loadLibraryInfo(appID);
-      if (!appInfo) {
-        return { success: false, error: 'Game not found' };
-      }
-
-      return await getSteamAppIdWithFallback(
-        appInfo.name,
-        appInfo.version,
-        'app:get-steam-app-id'
-      );
-    }
+export function registerSteamHandlers(mainWindow: BrowserWindow) {
+  const getSteamAppId = ipcProcedure(
+    ElectronRpc.app.getSteamAppId,
+    ipcBoundary((_, appID: number) =>
+      getSteamAppIdForGame(appID).pipe(
+        Effect.map((appId) => ({ status: 'success' as const, appId }))
+      )
+    )
   );
 
-  // Kill Steam process
-  ipcMain.handle('app:kill-steam', async () => {
-    if (!isLinux()) {
-      return { success: false, error: 'Only available on Linux' };
-    }
-
-    console.log('[steam] Attempting to kill Steam process...');
-
-    return new Promise<{ success: boolean; error?: string }>((resolve) => {
-      // Try steam -shutdown first, then killall as fallback
-      exec('steam -shutdown', (error) => {
-        if (error) {
-          // pkill returns non-zero if no process found, try killall
-          exec('killall steam', (error2) => {
-            if (error2) {
-              console.log('[steam] No Steam process found to kill');
-              // Not an error - Steam might not be running
-              resolve({ success: true });
-            } else {
-              console.log('[steam] Steam process killed via killall');
-              resolve({ success: true });
-            }
-          });
-        } else {
-          console.log('[steam] Steam process killed via pkill');
-          resolve({ success: true });
-        }
-      });
-    });
-  });
-
-  // Start Steam
-  ipcMain.handle('app:start-steam', async () => {
-    if (!isLinux()) {
-      return { success: false, error: 'Only available on Linux' };
-    }
-
-    console.log('[steam] Starting Steam...');
-
-    return new Promise<{ success: boolean; error?: string }>((resolve) => {
-      // Launch Steam detached so it doesn't block
-      const child = spawn('steam', [], {
-        detached: true,
-        stdio: 'ignore',
-      });
-
-      child.unref();
-
-      let timeoutId: NodeJS.Timeout | null = setTimeout(() => {
-        console.log('[steam] Steam launch command executed');
-        timeoutId = null;
-        resolve({ success: true });
-      }, 1000);
-
-      child.on('error', (error) => {
-        console.error('[steam] Failed to start Steam:', error);
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-          timeoutId = null;
-        }
-        resolve({ success: false, error: error.message });
-      });
-
-      child.on('exit', (code) => {
-        if (code !== 0 && code !== null) {
-          console.error(`[steam] Steam process exited with code ${code}`);
-          if (timeoutId) {
-            clearTimeout(timeoutId);
-            timeoutId = null;
-          }
-          resolve({
-            success: false,
-            error: `Steam process exited with code ${code}`,
-          });
-        }
-      });
-    });
-  });
-
-  // Launch Steam app (legacy - for backward compatibility)
-  ipcMain.handle('app:launch-steam-app', async (_, appID: number) => {
-    if (!isLinux()) {
-      return { success: false, error: 'Only available on Linux' };
-    }
-
-    const appInfo = loadLibraryInfo(appID);
-    if (!appInfo) {
-      return { success: false, error: 'Game not found' };
-    }
-
-    // Check if this is a UMU game
-    if (appInfo.umu) {
-      // For UMU games, only add shortcut if it doesn't already exist
-      let { success, appId } = await getSteamAppIdWithFallback(
-        appInfo.name,
-        appInfo.version,
-        'steam'
-      );
-
-      if (!success || !appId) {
-        const result = await addUmuGameToSteam({
-          appID,
-          name: appInfo.name,
-          version: appInfo.version,
-        });
-        if (!result.success) {
-          return result;
-        }
-        const lookup = await getSteamAppIdWithFallback(
-          appInfo.name,
-          appInfo.version,
-          'steam'
-        );
-        success = lookup.success;
-        appId = lookup.appId;
-      }
-
-      // Launch via Steam
-
-      if (!success || !appId) {
-        return { success: false, error: 'Failed to get Steam shortcut ID' };
-      }
-
-      return launchViaSteam(appId);
-    }
-
-    // Legacy mode
-    const { success, appId } = await getSteamAppIdWithFallback(
-      appInfo.name,
-      appInfo.version,
-      'steam'
-    );
-
-    if (!success || appId == null) {
-      return { success: false, error: 'Failed to get Steam shortcut ID' };
-    }
-
-    console.log(
-      `[steam] Launching app via Steam: ${appInfo.name} (shortcut ID: ${appId})`
-    );
-
-    return launchViaSteam(appId);
-  });
-
-  // Check if prefix exists (legacy - for backward compatibility)
-  ipcMain.handle('app:check-prefix-exists', async (_, appID: number) => {
-    if (!isLinux()) {
-      return { exists: false, error: 'Only available on Linux' };
-    }
-
-    const libraryInfo = loadLibraryInfo(appID);
-    if (!libraryInfo) {
-      return { exists: false, error: 'Game not found' };
-    }
-
-    // Check if this is a UMU game
-    if (libraryInfo.umu?.winePrefixPath) {
-      const exists = fs.existsSync(libraryInfo.umu.winePrefixPath);
-      return {
-        exists,
-        prefixPath: libraryInfo.umu.winePrefixPath,
-      };
-    }
-
-    // Legacy mode
-    const { success, appId } = await getSteamAppIdWithFallback(
-      libraryInfo.name,
-      libraryInfo.version,
-      'prefix'
-    );
-
-    const homeDir = getHomeDir();
-    if (!homeDir) {
-      return { exists: false, error: 'Home directory not found' };
-    }
-
-    if (!success) {
-      return { exists: false, error: 'Failed to get Steam shortcut ID' };
-    }
-
-    const prefixPath = getProtonPrefixPath(appId!);
-    const exists = fs.existsSync(prefixPath);
-    console.log(
-      `[prefix] Checking prefix for appID ${appID}: ${exists ? 'exists' : 'not found'} at ${prefixPath}`
-    );
-
-    return { exists, prefixPath };
-  });
-
-  // Add to Steam (updated to support UMU)
-  ipcMain.handle(
-    'app:add-to-steam',
-    async (_, appID: number, oldSteamAppId: number | undefined) => {
-      if (!isLinux()) {
-        return { success: false, error: 'Only available on Linux' };
-      }
-
-      ensureLibraryDir();
-
-      const appInfo = loadLibraryInfo(appID);
-      if (!appInfo) {
-        return { success: false, error: 'Game not found' };
-      }
-
-      // If this is a UMU game, use the new shortcut method
-      if (appInfo.umu) {
-        const result = await addUmuGameToSteam({
-          appID,
-          name: appInfo.name,
-          version: appInfo.version,
-        });
-
-        if (result.success && result.steamAppId) {
-          sendNotification({
-            message: `Added ${appInfo.name} to Steam (UMU mode)`,
-            id: generateNotificationId(),
-            type: 'success',
-          });
-        }
-
-        return result;
-      }
-
-      // Legacy mode (original behavior)
-      let launchOptions = appInfo.launchArguments ?? '';
-
-      // remove any wineprefix=..... from the launch options
-      launchOptions = launchOptions.replace(/WINEPREFIX=\S*\s?/g, '').trim();
-
-      // Format game name with version for unique Steam shortcut
-      const versionedGameName = getVersionedGameName(
-        appInfo.name,
-        appInfo.version
-      );
-
-      // Use steamtinkerlaunch to add the game to steam
-      const result = await addGameToSteam({
-        name: appInfo.name,
-        version: appInfo.version,
-        launchExecutable: appInfo.launchExecutable,
-        cwd: appInfo.cwd,
-        wrapperCommand: launchOptions || '%command%',
-        appID,
-        compatibilityTool: 'proton_experimental',
-      });
-
-      if (!result) {
-        return { success: false };
-      }
-
-      // Get the new Steam app ID after adding
-      const { success, appId: newSteamAppId } =
-        await getNonSteamGameAppID(versionedGameName);
-
-      if (!success || !newSteamAppId) {
-        console.warn(
-          `[add-to-steam] Failed to get new Steam app ID for "${versionedGameName}"`
-        );
-        return { success: true }; // Still return success since Steam add worked
-      }
-
-      // Save original launchArguments before migration attempt
-      const originalLaunchArguments = appInfo.launchArguments;
-      let shouldUpdateLaunchArguments = true; // Default to true if no migration needed
-
-      // Migrate prefix if oldSteamAppId is provided and differs from new ID
-      console.log('oldSteamAppId', oldSteamAppId);
-      console.log('newSteamAppId', newSteamAppId);
-      console.log('oldSteamAppId !== 0', oldSteamAppId !== 0);
-      console.log(
-        'oldSteamAppId !== newSteamAppId',
-        oldSteamAppId !== newSteamAppId
-      );
-      if (
-        oldSteamAppId &&
-        oldSteamAppId !== 0 &&
-        oldSteamAppId !== newSteamAppId
-      ) {
-        const homeDir = getHomeDir();
-        if (!homeDir) {
-          console.warn(
-            '[add-to-steam] Home directory not found, skipping prefix migration'
+  const launchSteamApp = ipcProcedure(
+    ElectronRpc.app.launchSteamApp,
+    ipcBoundary((_, appID: number) =>
+      Effect.gen(function* () {
+        if (!isLinux()) {
+          return yield* Effect.fail(
+            new FileSystemError({ message: 'Only available on Linux' })
           );
-          shouldUpdateLaunchArguments = false; // Don't update if home dir not found
-        } else {
-          const compatDataDir = `${homeDir}/.steam/steam/steamapps/compatdata`;
-          const oldAppIdDir = `${compatDataDir}/${oldSteamAppId}`;
-          const newAppIdDir = `${compatDataDir}/${newSteamAppId}`;
-
-          try {
-            // Check if old app ID directory exists
-            if (fs.existsSync(oldAppIdDir)) {
-              // Check if new app ID directory already exists
-              if (fs.existsSync(newAppIdDir)) {
-                console.warn(
-                  `[add-to-steam] New compatdata directory already exists at ${newAppIdDir}, skipping migration`
-                );
-                // New directory already exists, safe to update launchArguments
-                shouldUpdateLaunchArguments = true;
-              } else {
-                // Try to rename first (fastest, works on same filesystem)
-                try {
-                  fs.renameSync(oldAppIdDir, newAppIdDir);
-                  console.log(
-                    `[add-to-steam] Successfully migrated compatdata directory from ${oldAppIdDir} to ${newAppIdDir}`
-                  );
-                  sendNotification({
-                    message: `Successfully migrated prefix to new version.`,
-                    id: generateNotificationId(),
-                    type: 'success',
-                  });
-                  // Migration succeeded, safe to update launchArguments
-                  shouldUpdateLaunchArguments = true;
-                } catch (renameError) {
-                  // If rename fails (e.g., cross-filesystem), use copy + delete
-                  console.log(
-                    `[add-to-steam] Rename failed (possibly cross-filesystem), using copy instead`
-                  );
-                  // Copy recursively, preserving symlinks (lstat + readlink/symlink)
-                  const copyRecursiveSync = (src: string, dest: string) => {
-                    const exists = fs.existsSync(src);
-                    if (!exists) return;
-                    const stats = fs.lstatSync(src);
-                    if (stats.isSymbolicLink()) {
-                      const target = fs.readlinkSync(src);
-                      fs.symlinkSync(target, dest);
-                      return;
-                    }
-                    if (stats.isDirectory()) {
-                      if (!fs.existsSync(dest)) {
-                        fs.mkdirSync(dest, { recursive: true });
-                      }
-                      fs.readdirSync(src).forEach((childItemName) => {
-                        copyRecursiveSync(
-                          join(src, childItemName),
-                          join(dest, childItemName)
-                        );
-                      });
-                    } else {
-                      fs.copyFileSync(src, dest);
-                    }
-                  };
-                  copyRecursiveSync(oldAppIdDir, newAppIdDir);
-                  // Delete old directory
-                  fs.rmSync(oldAppIdDir, { recursive: true, force: true });
-                  console.log(
-                    `[add-to-steam] Successfully copied compatdata directory from ${oldAppIdDir} to ${newAppIdDir}`
-                  );
-
-                  sendNotification({
-                    message: `Successfully migrated prefix to new version.`,
-                    id: generateNotificationId(),
-                    type: 'success',
-                  });
-                  // Migration succeeded, safe to update launchArguments
-                  shouldUpdateLaunchArguments = true;
-                }
-              }
-            } else {
-              console.log(
-                `[add-to-steam] Old compatdata directory not found at ${oldAppIdDir}, skipping migration`
-              );
-              sendNotification({
-                message: `Old prefix not found, skipping migration`,
-                id: generateNotificationId(),
-                type: 'error',
-              });
-              // Old directory doesn't exist, but no error occurred in migration
-              // Safe to update launchArguments to new path
-              shouldUpdateLaunchArguments = true;
-            }
-          } catch (migrationError) {
-            console.error(
-              `[add-to-steam] Error migrating prefix:`,
-              migrationError
+        }
+        let appInfo = loadLibraryInfo(appID);
+        if (!appInfo) {
+          return yield* Effect.fail(
+            new FileSystemError({ message: 'Game not found' })
+          );
+        }
+        const existingSteamShortcut = yield* findSteamShortcutForGame(appID);
+        const existingSteamAppId = existingSteamShortcut?.appId;
+        let migrated = false;
+        if (
+          !appInfo.umu &&
+          appInfo.launchExecutable.toLowerCase().endsWith('.exe')
+        ) {
+          const { migrateToUmu } = yield* Effect.promise(
+            () => import('@/electron/handlers/handler.umu.js')
+          );
+          const migration = yield* Effect.tryPromise({
+            try: () => migrateToUmu(appID, existingSteamAppId),
+            catch: (cause) =>
+              new FileSystemError({
+                message: `Migration failed: ${formatError(cause)}`,
+                cause,
+              }),
+          });
+          if (!migration.success) {
+            return yield* Effect.fail(
+              new FileSystemError({
+                message: migration.error ?? 'Migration failed',
+              })
             );
-            // Don't fail the operation if migration fails
-            sendNotification({
-              message: `Error migrating prefix: ${migrationError}`,
-              id: generateNotificationId(),
-              type: 'error',
-            });
-            // Migration failed, restore original launchArguments
-            shouldUpdateLaunchArguments = false;
-            appInfo.launchArguments = originalLaunchArguments;
+          }
+          appInfo = loadLibraryInfo(appID);
+          if (!appInfo) {
+            return yield* Effect.fail(
+              new FileSystemError({
+                message: 'Game disappeared during migration',
+              })
+            );
+          }
+          migrated = true;
+        }
+
+        const shouldUpsertShortcut =
+          existingSteamAppId === undefined ||
+          migrated ||
+          (appInfo.umu !== undefined &&
+            appInfo.umu.steamShortcutId === undefined);
+        if (shouldUpsertShortcut) {
+          const added = yield* runSteamMutationWithConfirmation(
+            mainWindow,
+            'add',
+            {
+              appID,
+              oldSteamAppId: existingSteamAppId,
+            }
+          );
+          if (added.status === 'cancelled') return added;
+          if (added.steamAppId === undefined) {
+            return yield* Effect.fail(
+              new FileSystemError({
+                message:
+                  'Steam did not return a shortcut ID after adding the game',
+              })
+            );
+          }
+          return yield* launchViaSteam(added.steamAppId, added.installation);
+        }
+        if (existingSteamShortcut !== undefined) {
+          return yield* launchViaSteam(
+            existingSteamShortcut.appId,
+            existingSteamShortcut.installation
+          );
+        }
+        return yield* Effect.fail(
+          new FileSystemError({ message: 'Steam shortcut was not found' })
+        );
+      })
+    )
+  );
+
+  const checkPrefixExists = ipcProcedure(
+    ElectronRpc.app.checkPrefixExists,
+    ipcBoundary((_, appID: number) =>
+      Effect.gen(function* () {
+        const appInfo = loadLibraryInfo(appID);
+        if (!appInfo) return { exists: false, error: 'Game not found' };
+        if (appInfo.umu?.winePrefixPath) {
+          return {
+            exists: fs.existsSync(appInfo.umu.winePrefixPath),
+            prefixPath: appInfo.umu.winePrefixPath,
+          };
+        }
+        const lookup = yield* Effect.either(getSteamAppIdForGame(appID));
+        if (lookup._tag === 'Left') {
+          return { exists: false, error: lookup.left.message };
+        }
+        const prefixPath = getProtonPrefixPath(lookup.right);
+        return { exists: fs.existsSync(prefixPath), prefixPath };
+      })
+    )
+  );
+
+  const addToSteam = ipcProcedure(
+    ElectronRpc.app.addToSteam,
+    ipcBoundary((_, appID: number, oldSteamAppId: number | undefined) =>
+      Effect.gen(function* () {
+        if (!isLinux()) {
+          return yield* Effect.fail(
+            new FileSystemError({ message: 'Only available on Linux' })
+          );
+        }
+        ensureLibraryDir();
+        let appInfo = loadLibraryInfo(appID);
+        if (!appInfo) {
+          return yield* Effect.fail(
+            new FileSystemError({ message: 'Game not found' })
+          );
+        }
+        if (
+          !appInfo.umu &&
+          appInfo.launchExecutable.toLowerCase().endsWith('.exe')
+        ) {
+          const detected = yield* findSteamAppIdForGame(appID);
+          const { migrateToUmu } = yield* Effect.promise(
+            () => import('@/electron/handlers/handler.umu.js')
+          );
+          const migration = yield* Effect.tryPromise({
+            try: () => migrateToUmu(appID, oldSteamAppId ?? detected),
+            catch: (cause) =>
+              new FileSystemError({
+                message: `Migration failed: ${formatError(cause)}`,
+                cause,
+              }),
+          });
+          if (!migration.success) {
+            return yield* Effect.fail(
+              new FileSystemError({
+                message: migration.error ?? 'Migration failed',
+              })
+            );
+          }
+          appInfo = loadLibraryInfo(appID);
+          if (!appInfo) {
+            return yield* Effect.fail(
+              new FileSystemError({
+                message: 'Game disappeared during migration',
+              })
+            );
           }
         }
-      }
+        return yield* runSteamMutationWithConfirmation(mainWindow, 'add', {
+          appID,
+          oldSteamAppId,
+        });
+      })
+    )
+  );
 
-      // Update the library JSON with the new WINEPREFIX path only if migration succeeded or not needed
-      if (shouldUpdateLaunchArguments) {
-        const protonPath = getProtonPrefixPath(newSteamAppId);
-        const normalizedLaunchOptions = launchOptions || '%command%';
-        appInfo.launchArguments =
-          'WINEPREFIX=' + protonPath + ' ' + normalizedLaunchOptions;
+  const removeFromSteam = ipcProcedure(
+    ElectronRpc.app.removeFromSteam,
+    ipcBoundary((_, appID: number) => {
+      if (!isLinux()) {
+        return Effect.fail(
+          new FileSystemError({ message: 'Only available on Linux' })
+        );
       }
-      saveLibraryInfo(appID, appInfo);
+      return runSteamMutationWithConfirmation(mainWindow, 'remove', { appID });
+    })
+  );
 
-      return { success: true };
-    }
+  return router(
+    getSteamAppId,
+    launchSteamApp,
+    checkPrefixExists,
+    addToSteam,
+    removeFromSteam
   );
 }

@@ -1,30 +1,36 @@
+import { formatError, NetworkError, ValidationError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import axios from 'axios';
+import { exec, spawn } from 'child_process';
+import { createHash } from 'crypto';
+import { Effect } from 'effect';
 import { app } from 'electron';
 import {
   chmodSync,
+  closeSync,
+  copyFileSync,
+  createReadStream,
   createWriteStream,
   existsSync,
   mkdirSync,
-  readFileSync,
+  openSync,
   readdirSync,
+  readFileSync,
+  readSync,
   rmSync,
   statSync,
-  copyFileSync,
   writeFileSync,
-  openSync,
-  closeSync,
-  readSync,
   writeSync,
-  createReadStream,
 } from 'original-fs';
-import { basename, dirname, join } from 'path';
-import { setTimeout as setTimeoutPromise } from 'timers/promises';
-import { spawn, exec } from 'child_process';
-import { createHash } from 'crypto';
-import * as zlib from 'zlib';
 import * as path from 'path';
-import { __dirname as persistentDataDir } from '@/electron/manager/manager.paths.js';
+import { basename, dirname, join } from 'path';
+import semver from 'semver';
+import { setTimeout as setTimeoutPromise } from 'timers/promises';
+import * as zlib from 'zlib';
 import { getEffectiveOnlineState } from '@/electron/lib/online.js';
+import { runElectronEffect } from '@/electron/runtime.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
 
 function isDev() {
   return !app.isPackaged;
@@ -50,10 +56,6 @@ let __dirname = isDev()
 if (process.platform === 'linux') {
   // it's most likely sandboxed, so just use ./
   __dirname = './';
-}
-
-function getBackupSourceRoot() {
-  return process.platform === 'linux' ? persistentDataDir : __dirname;
 }
 
 /**
@@ -94,11 +96,11 @@ async function* copyDirectoryAsync(
 ): AsyncGenerator<{ file: string; success: boolean; error?: string }> {
   if (!existsSync(source)) return;
 
-  let stat;
+  let stat: ReturnType<typeof statSync>;
   try {
     stat = statSync(source);
   } catch (err: any) {
-    console.error(`[updater] Failed to stat ${source}: ${err.message}`);
+    logger.sync.error(`[updater] Failed to stat ${source}: ${err.message}`);
     yield { file: source, success: false, error: err.message };
     return;
   }
@@ -109,7 +111,7 @@ async function* copyDirectoryAsync(
       copyFileSync(source, destination);
       yield { file: source, success: true };
     } catch (error: any) {
-      console.error(`[updater] Failed to copy ${source}: ${error.message}`);
+      logger.sync.error(`[updater] Failed to copy ${source}: ${error.message}`);
       yield { file: source, success: false, error: error.message };
     }
     return;
@@ -124,7 +126,7 @@ async function* copyDirectoryAsync(
     const entries = readdirSync(source);
     for (const entry of entries) {
       if (dirsToSkip.includes(entry)) {
-        console.log(`[updater] Skipping ${entry} (will be reinstalled)`);
+        logger.sync.info(`[updater] Skipping ${entry} (will be reinstalled)`);
         continue;
       }
 
@@ -135,7 +137,7 @@ async function* copyDirectoryAsync(
       yield* copyDirectoryAsync(srcPath, destPath);
     }
   } catch (error: any) {
-    console.error(
+    logger.sync.error(
       `[updater] Failed to read directory ${source}: ${error.message}`
     );
     yield { file: source, success: false, error: error.message };
@@ -151,7 +153,7 @@ async function backupFilesAsync(
   updateStatus: (text: string, subtext?: string) => void,
   updateProgress: (current: number, total: number, speed: string) => void
 ): Promise<{ success: boolean; needsAddonReinstall: boolean }> {
-  const sourceRoot = getBackupSourceRoot();
+  const sourceRoot = __dirname;
 
   // First, count total files to backup
   let totalFiles = 0;
@@ -160,7 +162,7 @@ async function backupFilesAsync(
     totalFiles += countFilesToBackup(source);
   }
 
-  console.log(
+  logger.sync.info(
     `[updater] Total files to backup: ${totalFiles} from ${sourceRoot}`
   );
 
@@ -176,7 +178,7 @@ async function backupFilesAsync(
     const destination = join(tempFolder, file);
 
     if (!existsSync(source)) {
-      console.log(`[updater] Skipping ${file} (does not exist)`);
+      logger.sync.info(`[updater] Skipping ${file} (does not exist)`);
       continue;
     }
 
@@ -185,7 +187,7 @@ async function backupFilesAsync(
       needsAddonReinstall = true;
     }
 
-    console.log(`[updater] Backing up ${source} to ${destination}`);
+    logger.sync.info(`[updater] Backing up ${source} to ${destination}`);
 
     for await (const result of copyDirectoryAsync(source, destination)) {
       copiedFiles++;
@@ -211,7 +213,7 @@ async function backupFilesAsync(
   }
 
   if (failedFiles.length > 0) {
-    console.warn(
+    logger.sync.warn(
       `[updater] Failed to backup ${failedFiles.length} files:`,
       failedFiles.slice(0, 10)
     );
@@ -254,10 +256,25 @@ async function downloadFileWithProgress(
       if (settled) return;
       settled = true;
       if (error) {
+        response.data.unpipe(writer);
+        const writerClosed = new Promise<void>((close) => {
+          if (writer.closed) close();
+          else writer.once('close', close);
+        });
+        const responseClosed = new Promise<void>((close) => {
+          if (response.data.closed) close();
+          else response.data.once('close', close);
+        });
         writer.destroy();
         response.data.destroy(error);
-        rmSync(destination, { force: true });
-        reject(error);
+        void Promise.all([writerClosed, responseClosed]).then(() => {
+          try {
+            rmSync(destination, { force: true });
+            reject(error);
+          } catch (cleanupError) {
+            reject(cleanupError);
+          }
+        });
         return;
       }
       resolve();
@@ -285,12 +302,25 @@ type GithubRelease = {
   tag_name: string;
   body?: string;
   prerelease?: boolean;
+  created_at: string;
   assets: ReleaseAsset[];
 };
 
 function getSetupVersionFromRelease(release: GithubRelease): string | null {
   const match = release.body?.match(/Setup Version: (.*)/);
   return match?.[1]?.trim() ?? null;
+}
+
+function compareReleaseOrder(a: GithubRelease, b: GithubRelease): number {
+  const versionA = semver.clean(a.tag_name);
+  const versionB = semver.clean(b.tag_name);
+
+  if (versionA && versionB) {
+    return semver.compare(versionB, versionA);
+  }
+  if (versionA) return -1;
+  if (versionB) return 1;
+  return 0;
 }
 
 function getSetupAsset(release: GithubRelease): ReleaseAsset | undefined {
@@ -335,53 +365,92 @@ async function hashFile(filePath: string, algorithm: string): Promise<string> {
   });
 }
 
-async function verifyReleaseArtifact(
+function verifyReleaseArtifact(
   artifactPath: string,
   expectedArtifact: ReleaseAsset
-): Promise<void> {
-  const size = statSync(artifactPath).size;
-  if (
-    Number.isFinite(expectedArtifact.size) &&
-    expectedArtifact.size &&
-    size !== expectedArtifact.size
-  ) {
-    throw new Error(
-      `Artifact size mismatch: expected ${expectedArtifact.size}, got ${size}`
-    );
-  }
+): Effect.Effect<void, ValidationError> {
+  return Effect.gen(function* () {
+    const size = yield* Effect.try({
+      try: () => statSync(artifactPath).size,
+      catch: (cause) =>
+        new ValidationError({
+          message: `Unable to inspect release artifact: ${formatError(cause)}`,
+          field: artifactPath,
+        }),
+    });
+    if (
+      Number.isFinite(expectedArtifact.size) &&
+      expectedArtifact.size &&
+      size !== expectedArtifact.size
+    ) {
+      return yield* Effect.fail(
+        new ValidationError({
+          message: `Artifact size mismatch: expected ${expectedArtifact.size}, got ${size}`,
+          field: artifactPath,
+        })
+      );
+    }
 
-  const parsedDigest = parseDigest(expectedArtifact.digest);
-  if (!parsedDigest) return;
+    const parsedDigest = parseDigest(expectedArtifact.digest);
+    if (!parsedDigest) return;
 
-  const actualDigest = await hashFile(artifactPath, parsedDigest.algorithm);
-  if (actualDigest !== parsedDigest.value) {
-    throw new Error(`Artifact digest mismatch for ${parsedDigest.algorithm}`);
-  }
+    const actualDigest = yield* Effect.tryPromise({
+      try: () => hashFile(artifactPath, parsedDigest.algorithm),
+      catch: (cause) =>
+        new ValidationError({
+          message: `Unable to hash release artifact: ${formatError(cause)}`,
+          field: artifactPath,
+        }),
+    });
+    if (actualDigest !== parsedDigest.value) {
+      return yield* Effect.fail(
+        new ValidationError({
+          message: `Artifact digest mismatch for ${parsedDigest.algorithm}`,
+          field: artifactPath,
+        })
+      );
+    }
+  });
 }
 
-async function downloadRangeChunk(
+function downloadRangeChunk(
   url: string,
   start: number,
   end: number
-): Promise<Buffer> {
-  const response = await axios({
-    url,
-    method: 'GET',
-    responseType: 'arraybuffer',
-    headers: {
-      Range: `bytes=${start}-${end}`,
-      'Accept-Encoding': 'identity',
-    },
-    timeout: 60000,
+): Effect.Effect<Buffer, NetworkError | ValidationError> {
+  return Effect.gen(function* () {
+    const response = yield* Effect.tryPromise({
+      try: () =>
+        axios({
+          url,
+          method: 'GET',
+          responseType: 'arraybuffer',
+          headers: {
+            Range: `bytes=${start}-${end}`,
+            'Accept-Encoding': 'identity',
+          },
+          timeout: 60000,
+        }),
+      catch: (cause) =>
+        new NetworkError({
+          message: `Failed to download bytes=${start}-${end}: ${formatError(cause)}`,
+          url,
+        }),
+    });
+
+    const expectedSize = end - start + 1;
+    const actualSize = Buffer.byteLength(response.data);
+    if (response.status !== 206 || actualSize !== expectedSize) {
+      return yield* Effect.fail(
+        new ValidationError({
+          message: `Invalid range response for bytes=${start}-${end}`,
+          field: 'rangeResponse',
+        })
+      );
+    }
+
+    return Buffer.from(response.data);
   });
-
-  const expectedSize = end - start + 1;
-  const actualSize = Buffer.byteLength(response.data);
-  if (response.status !== 206 || actualSize !== expectedSize) {
-    throw new Error(`Invalid range response for bytes=${start}-${end}`);
-  }
-
-  return Buffer.from(response.data);
 }
 
 function createRangeDownloadTasks(
@@ -414,7 +483,7 @@ function createRangeDownloadTasks(
   return tasks;
 }
 
-async function applyBlockmapPatch(params: {
+function applyBlockmapPatch(params: {
   sourceArtifact: string;
   oldBlockmapPath: string;
   outputArtifact: string;
@@ -423,92 +492,179 @@ async function applyBlockmapPatch(params: {
   expectedArtifact: ReleaseAsset;
   updateStatus: (text: string, subtext?: string) => void;
   updateProgress: (current: number, total: number, speed: string) => void;
-}): Promise<void> {
-  const oldMap = JSON.parse(
-    zlib.gunzipSync(readFileSync(params.oldBlockmapPath)).toString('utf8')
-  );
-  const newMap = JSON.parse(
-    zlib.gunzipSync(readFileSync(params.newBlockmapPath)).toString('utf8')
-  );
-  const oldFile = oldMap.files?.[0];
-  const newFile = newMap.files?.[0];
-  if (!oldFile || !newFile) throw new Error('Invalid blockmap payload');
-
-  const checksumToBlocks = new Map<
-    string,
-    Array<{ offset: number; size: number }>
-  >();
-  let oldOffset = oldFile.offset || 0;
-  for (let i = 0; i < oldFile.checksums.length; i++) {
-    const key = getBlockKey(oldFile.checksums[i], oldFile.sizes[i]);
-    const blocks = checksumToBlocks.get(key) ?? [];
-    blocks.push({ offset: oldOffset, size: oldFile.sizes[i] });
-    checksumToBlocks.set(key, blocks);
-    oldOffset += oldFile.sizes[i];
-  }
-
-  let sourceFd: number | null = null;
-  let outFd: number | null = null;
-  try {
-    sourceFd = openSync(params.sourceArtifact, 'r');
-    outFd = openSync(params.outputArtifact, 'w');
-    let writeOffset = newFile.offset || 0;
-    const misses: Array<{ offset: number; size: number }> = [];
-
-    if (writeOffset > 0) {
-      const header = await downloadRangeChunk(
-        params.targetUrl,
-        0,
-        writeOffset - 1
+}): Effect.Effect<void, NetworkError | ValidationError> {
+  return Effect.gen(function* () {
+    const { oldMap, newMap } = yield* Effect.try({
+      try: () => ({
+        oldMap: JSON.parse(
+          zlib.gunzipSync(readFileSync(params.oldBlockmapPath)).toString('utf8')
+        ),
+        newMap: JSON.parse(
+          zlib.gunzipSync(readFileSync(params.newBlockmapPath)).toString('utf8')
+        ),
+      }),
+      catch: (cause) =>
+        new ValidationError({
+          message: `Unable to parse blockmap payload: ${formatError(cause)}`,
+          field: 'blockmap',
+        }),
+    });
+    const oldFile = oldMap.files?.[0];
+    const newFile = newMap.files?.[0];
+    if (!oldFile || !newFile) {
+      return yield* Effect.fail(
+        new ValidationError({
+          message: 'Invalid blockmap payload',
+          field: 'blockmap',
+        })
       );
-      writeSync(outFd, header, 0, header.length, 0);
     }
 
-    for (let i = 0; i < newFile.checksums.length; i++) {
-      const size = newFile.sizes[i];
-      const blocks = checksumToBlocks.get(
-        getBlockKey(newFile.checksums[i], size)
-      );
-      const matched = blocks?.pop();
-      if (matched) {
-        const buffer = Buffer.alloc(size);
-        const bytesRead = readSync(sourceFd, buffer, 0, size, matched.offset);
-        if (bytesRead !== size)
-          throw new Error('Short read from source artifact');
-        writeSync(outFd, buffer, 0, size, writeOffset);
-      } else {
-        misses.push({ offset: writeOffset, size });
+    const checksumToBlocks = new Map<
+      string,
+      Array<{ offset: number; size: number }>
+    >();
+    let oldOffset = oldFile.offset || 0;
+    for (let i = 0; i < oldFile.checksums.length; i++) {
+      const key = getBlockKey(oldFile.checksums[i], oldFile.sizes[i]);
+      const blocks = checksumToBlocks.get(key) ?? [];
+      blocks.push({ offset: oldOffset, size: oldFile.sizes[i] });
+      checksumToBlocks.set(key, blocks);
+      oldOffset += oldFile.sizes[i];
+    }
+
+    let sourceFd: number | null = null;
+    let outFd: number | null = null;
+    try {
+      sourceFd = yield* Effect.try({
+        try: () => openSync(params.sourceArtifact, 'r'),
+        catch: (cause) =>
+          new ValidationError({
+            message: `Unable to open source artifact: ${formatError(cause)}`,
+            field: params.sourceArtifact,
+          }),
+      });
+      outFd = yield* Effect.try({
+        try: () => openSync(params.outputArtifact, 'w'),
+        catch: (cause) =>
+          new ValidationError({
+            message: `Unable to open output artifact: ${formatError(cause)}`,
+            field: params.outputArtifact,
+          }),
+      });
+      let writeOffset = newFile.offset || 0;
+      const misses: Array<{ offset: number; size: number }> = [];
+
+      if (writeOffset > 0) {
+        const header = yield* downloadRangeChunk(
+          params.targetUrl,
+          0,
+          writeOffset - 1
+        );
+        yield* Effect.try({
+          try: () => writeSync(outFd!, header, 0, header.length, 0),
+          catch: (cause) =>
+            new ValidationError({
+              message: `Unable to write artifact header: ${formatError(cause)}`,
+              field: params.outputArtifact,
+            }),
+        });
       }
-      writeOffset += size;
-      if (
-        i === newFile.checksums.length - 1 ||
-        (i + 1) % PATCH_PROGRESS_INTERVAL === 0
-      ) {
-        params.updateStatus('Building setup patch');
-        params.updateProgress(i + 1, newFile.checksums.length, '');
+
+      for (let i = 0; i < newFile.checksums.length; i++) {
+        const size = newFile.sizes[i];
+        const blocks = checksumToBlocks.get(
+          getBlockKey(newFile.checksums[i], size)
+        );
+        const matched = blocks?.pop();
+        if (matched) {
+          const buffer = Buffer.alloc(size);
+          const bytesRead = yield* Effect.try({
+            try: () => readSync(sourceFd!, buffer, 0, size, matched.offset),
+            catch: (cause) =>
+              new ValidationError({
+                message: `Unable to read source artifact: ${formatError(cause)}`,
+                field: params.sourceArtifact,
+              }),
+          });
+          if (bytesRead !== size) {
+            return yield* Effect.fail(
+              new ValidationError({
+                message: 'Short read from source artifact',
+                field: params.sourceArtifact,
+              })
+            );
+          }
+          yield* Effect.try({
+            try: () => writeSync(outFd!, buffer, 0, size, writeOffset),
+            catch: (cause) =>
+              new ValidationError({
+                message: `Unable to write patched artifact: ${formatError(cause)}`,
+                field: params.outputArtifact,
+              }),
+          });
+        } else {
+          misses.push({ offset: writeOffset, size });
+        }
+        writeOffset += size;
+        if (
+          i === newFile.checksums.length - 1 ||
+          (i + 1) % PATCH_PROGRESS_INTERVAL === 0
+        ) {
+          params.updateStatus('Building setup patch');
+          params.updateProgress(i + 1, newFile.checksums.length, '');
+        }
+      }
+
+      const tasks = createRangeDownloadTasks(misses);
+      let downloaded = 0;
+      const total = tasks.reduce((sum, task) => sum + task.size, 0);
+      for (const task of tasks) {
+        const chunk = yield* downloadRangeChunk(
+          params.targetUrl,
+          task.start,
+          task.end
+        );
+        yield* Effect.try({
+          try: () => writeSync(outFd!, chunk, 0, chunk.length, task.start),
+          catch: (cause) =>
+            new ValidationError({
+              message: `Unable to write downloaded patch data: ${formatError(cause)}`,
+              field: params.outputArtifact,
+            }),
+        });
+        downloaded += chunk.length;
+        params.updateStatus('Downloading setup patch data');
+        params.updateProgress(downloaded, total, '');
+      }
+    } finally {
+      if (sourceFd !== null) {
+        yield* Effect.try({
+          try: () => closeSync(sourceFd!),
+          catch: (cause) =>
+            new ValidationError({
+              message: `Unable to close source artifact: ${formatError(cause)}`,
+              field: params.sourceArtifact,
+            }),
+        });
+      }
+      if (outFd !== null) {
+        yield* Effect.try({
+          try: () => closeSync(outFd!),
+          catch: (cause) =>
+            new ValidationError({
+              message: `Unable to close output artifact: ${formatError(cause)}`,
+              field: params.outputArtifact,
+            }),
+        });
       }
     }
 
-    const tasks = createRangeDownloadTasks(misses);
-    let downloaded = 0;
-    const total = tasks.reduce((sum, task) => sum + task.size, 0);
-    for (const task of tasks) {
-      const chunk = await downloadRangeChunk(
-        params.targetUrl,
-        task.start,
-        task.end
-      );
-      writeSync(outFd, chunk, 0, chunk.length, task.start);
-      downloaded += chunk.length;
-      params.updateStatus('Downloading setup patch data');
-      params.updateProgress(downloaded, total, '');
-    }
-  } finally {
-    if (sourceFd !== null) closeSync(sourceFd);
-    if (outFd !== null) closeSync(outFd);
-  }
-
-  await verifyReleaseArtifact(params.outputArtifact, params.expectedArtifact);
+    yield* verifyReleaseArtifact(
+      params.outputArtifact,
+      params.expectedArtifact
+    );
+  });
 }
 
 async function downloadSetupAppImageWithDifferentialFallback(params: {
@@ -554,20 +710,24 @@ async function downloadSetupAppImageWithDifferentialFallback(params: {
         params.updateStatus,
         params.updateProgress
       );
-      await applyBlockmapPatch({
-        sourceArtifact: currentSetupPath,
-        oldBlockmapPath,
-        outputArtifact: params.destination,
-        newBlockmapPath,
-        targetUrl: params.latestAsset.browser_download_url,
-        expectedArtifact: params.latestAsset,
-        updateStatus: params.updateStatus,
-        updateProgress: params.updateProgress,
-      });
-      console.log('[updater] Setup AppImage differential update succeeded');
+      await runElectronEffect(
+        applyBlockmapPatch({
+          sourceArtifact: currentSetupPath,
+          oldBlockmapPath,
+          outputArtifact: params.destination,
+          newBlockmapPath,
+          targetUrl: params.latestAsset.browser_download_url,
+          expectedArtifact: params.latestAsset,
+          updateStatus: params.updateStatus,
+          updateProgress: params.updateProgress,
+        })
+      );
+      logger.sync.info(
+        '[updater] Setup AppImage differential update succeeded'
+      );
       return;
     } catch (error) {
-      console.warn(
+      logger.sync.warn(
         '[updater] Setup AppImage differential update failed, falling back to full download:',
         error
       );
@@ -591,6 +751,20 @@ async function backupStateForSetupReplacement(
   updateProgress: (current: number, total: number, speed: string) => void
 ) {
   const tempFolder = join(app.getPath('temp'), 'ogi-update-backup');
+
+  if (process.platform === 'linux') {
+    logger.sync.info('[updater] Skipping setup backup on Linux.');
+    try {
+      rmSync(tempFolder, { recursive: true, force: true });
+    } catch (cleanupError: any) {
+      logger.sync.warn(
+        '[updater] Failed to clean stale Linux update backup:',
+        cleanupError.message
+      );
+    }
+    return;
+  }
+
   updateStatus('Backing up Files', 'Calculating...');
 
   try {
@@ -606,9 +780,9 @@ async function backupStateForSetupReplacement(
           join(tempFolder, 'needs-addon-reinstall.flag'),
           new Date().toISOString()
         );
-        console.log('[updater] Created addon reinstall flag');
+        logger.sync.info('[updater] Created addon reinstall flag');
       } catch (flagError: any) {
-        console.warn(
+        logger.sync.warn(
           '[updater] Failed to create reinstall flag:',
           flagError.message
         );
@@ -616,12 +790,12 @@ async function backupStateForSetupReplacement(
     }
 
     if (!backupResult.success) {
-      console.warn(
+      logger.sync.warn(
         '[updater] Backup completed with some failures, but continuing...'
       );
     }
   } catch (backupError: any) {
-    console.error('[updater] Backup failed:', backupError.message);
+    logger.sync.error('[updater] Backup failed:', backupError.message);
     // Continue anyway - better to update with potential data loss than to leave broken
   }
 }
@@ -662,16 +836,18 @@ function killUpdaterProcesses(): Promise<void> {
           // Try killall as fallback (without wildcard, just try common names)
           exec('killall -q OpenGameInstaller-Setup.AppImage', (error2) => {
             if (error2) {
-              console.log('[updater] No Setup.AppImage process found to kill');
+              logger.sync.info(
+                '[updater] No Setup.AppImage process found to kill'
+              );
             } else {
-              console.log(
+              logger.sync.info(
                 '[updater] Killed Setup.AppImage process via killall'
               );
             }
             resolve();
           });
         } else {
-          console.log('[updater] Killed Setup.AppImage process via pkill');
+          logger.sync.info('[updater] Killed Setup.AppImage process via pkill');
           resolve();
         }
       });
@@ -705,11 +881,11 @@ export function checkIfInstallerUpdateAvailable(
     const onlineState = getEffectiveOnlineState();
     if (!onlineState.effectiveOnline) {
       if (onlineState.reason === 'cli-offline') {
-        console.log(
+        logger.sync.info(
           '[updater] Launched in offline mode, skipping update check.'
         );
       } else {
-        console.error('[updater] No internet connection available.');
+        logger.sync.error('[updater] No internet connection available.');
       }
       resolve({ success: true, updated: false });
       return;
@@ -717,18 +893,18 @@ export function checkIfInstallerUpdateAvailable(
 
     // check dirname of self
     if (basename(__dirname) !== 'update' && process.platform !== 'linux') {
-      console.log('[updater] Running portably, skipping update check.');
-      console.log(`[updater] Current directory: ${basename(__dirname)}`);
+      logger.sync.info('[updater] Running portably, skipping update check.');
+      logger.sync.info(`[updater] Current directory: ${basename(__dirname)}`);
       resolve({ success: true, updated: false });
       return;
     }
 
     if (process.platform === 'linux') {
-      console.log(
+      logger.sync.info(
         "[updater] Running on linux, most likely running the updater? let's just check to see if the thing exists."
       );
       if (!existsSync('../OpenGameInstaller-Setup.AppImage')) {
-        console.error('[updater] No setup found, exiting.');
+        logger.sync.error('[updater] No setup found, exiting.');
         resolve({
           success: false,
           updated: false,
@@ -737,48 +913,54 @@ export function checkIfInstallerUpdateAvailable(
         return;
       }
 
-      console.log('[updater] Setup found, continuing update process.');
+      logger.sync.info('[updater] Setup found, continuing update process.');
     }
 
     const localVersion = existsSync(`${__dirname}/../updater-version.txt`)
       ? readFileSync(`${__dirname}/../updater-version.txt`, 'utf8') || '0.0.0'
       : '0.0.0';
-    console.log(`[updater] Local version: ${localVersion}`);
+    logger.sync.info(`[updater] Local version: ${localVersion}`);
     const bleedingEdge = existsSync(`${__dirname}/../bleeding-edge.txt`);
     // check for updates
     try {
+      const local = semver.coerce(localVersion.trim())?.version ?? '0.0.0';
       const gitRepo = 'nat3z/OpenGameInstaller';
       const releases = await axios.get(
         `https://api.github.com/repos/${gitRepo}/releases`,
         { timeout: 10000 } // 10 second timeout for update check
       );
-      let latestRelease: any | undefined = undefined;
-      for (const rel of releases.data) {
-        if (!rel.body) continue;
+      const candidates = (releases.data as GithubRelease[])
+        .flatMap((release) => {
+          const setupVersion = getSetupVersionFromRelease(release);
+          const version = setupVersion
+            ? semver.coerce(setupVersion)?.version
+            : undefined;
+          if (
+            !version ||
+            (!bleedingEdge && release.prerelease) ||
+            (setupVersion &&
+              semver.eq(setupVersion.trim(), localVersion.trim()))
+          ) {
+            return [];
+          }
+          return [{ release, version }];
+        })
+        .sort((a, b) => compareReleaseOrder(a.release, b.release));
+      let latestRelease: GithubRelease | undefined = candidates[0]?.release;
 
-        const latestVersionResults = rel.body.match(/Setup Version: (.*)/);
-        if (!latestVersionResults || latestVersionResults.length < 2) {
-          continue;
-        }
-        const latestSetupVersion = latestVersionResults[1];
-        console.log(latestSetupVersion, localVersion);
-        if (latestSetupVersion === localVersion) {
-          break;
-        }
-        if (
-          rel.prerelease &&
-          bleedingEdge &&
-          latestSetupVersion !== localVersion
-        ) {
-          latestRelease = rel;
-          break;
-        } else if (!rel.prerelease && latestSetupVersion !== localVersion) {
-          latestRelease = rel;
-          break;
+      // disable the release if we already have this version
+      if (latestRelease) {
+        const wantedVersion = getSetupVersionFromRelease(latestRelease);
+        const version = wantedVersion
+          ? semver.coerce(wantedVersion)?.version
+          : undefined;
+        if (!version || !semver.gt(version, local)) {
+          latestRelease = undefined;
         }
       }
+
       if (!latestRelease) {
-        console.error('[updater] No new version available.');
+        logger.sync.error('[updater] No new version available.');
         resolve({ success: true, updated: false });
         return;
       }
@@ -786,7 +968,7 @@ export function checkIfInstallerUpdateAvailable(
       const latestSetupAsset = getSetupAsset(latestRelease);
       const latestSetupVersionUrl = latestSetupAsset?.browser_download_url;
       if (!latestSetupVersionUrl || !latestSetupAsset) {
-        console.error(
+        logger.sync.error(
           '[updater] No setup version found for the current platform.'
         );
         resolve({
@@ -796,14 +978,13 @@ export function checkIfInstallerUpdateAvailable(
         });
         return;
       }
-      console.log(
+      logger.sync.info(
         `[updater] Latest setup version url: ${latestSetupVersionUrl}`
       );
       // get the latest version of the setup from the description of the release
-      const latestVersionResults =
-        latestRelease.body.match(/Setup Version: (.*)/);
-      if (!latestVersionResults || latestVersionResults.length < 2) {
-        console.error(
+      const setupVersion = getSetupVersionFromRelease(latestRelease);
+      if (!setupVersion) {
+        logger.sync.error(
           '[updater] No setup version found in the release description.'
         );
         resolve({
@@ -813,12 +994,12 @@ export function checkIfInstallerUpdateAvailable(
         });
         return;
       }
-      const latestSetupVersion = latestVersionResults[1];
-      console.log(`[updater] Latest setup version: ${latestSetupVersion}`);
-      console.log(`[updater] Latest version: ${latestVersion}`);
+      const latestSetupVersion = setupVersion;
+      logger.sync.info(`[updater] Latest setup version: ${latestSetupVersion}`);
+      logger.sync.info(`[updater] Latest version: ${latestVersion}`);
 
       if (latestSetupVersion !== localVersion) {
-        console.log(`[updater] New version available: ${latestVersion}`);
+        logger.sync.info(`[updater] New version available: ${latestVersion}`);
 
         // Kill any running instances of Setup.AppImage or ogi-updater.exe before updating
         updateStatus('Stopping updater processes');
@@ -833,28 +1014,31 @@ export function checkIfInstallerUpdateAvailable(
             updateStatus,
             updateProgress
           );
-          console.log(`[updater] Setup downloaded successfully.`);
-          console.log(`[updater] Backing up files in update.`);
+          logger.sync.info(`[updater] Setup downloaded successfully.`);
+          logger.sync.info(`[updater] Backing up files in update.`);
           await backupStateForSetupReplacement(updateStatus, updateProgress);
 
           updateStatus('Starting Setup');
 
-          setTimeout(() => {
-            try {
-              spawn(directory, {
-                detached: true,
-                stdio: 'ignore',
-              }).unref();
-              process.exit(0);
-            } catch (spawnError: any) {
-              console.error(
-                '[updater] Failed to launch setup:',
-                spawnError.message
-              );
-              updateStatus('Update Failed', 'Please try again later');
-              process.exit(1);
-            }
-          }, 500);
+          await setTimeoutPromise(500);
+          try {
+            spawn(directory, {
+              detached: true,
+              stdio: 'ignore',
+            }).unref();
+          } catch (spawnError: any) {
+            logger.sync.error(
+              '[updater] Failed to launch setup:',
+              spawnError.message
+            );
+            updateStatus('Update Failed', 'Please try again later');
+            resolve({
+              success: false,
+              updated: false,
+              error: spawnError.message,
+            });
+            return;
+          }
           resolve({ success: true, updated: true });
         } else if (process.platform === 'linux') {
           await setTimeoutPromise(3000);
@@ -867,57 +1051,56 @@ export function checkIfInstallerUpdateAvailable(
             updateStatus,
             updateProgress,
           });
-          console.log(`[updater] Setup downloaded successfully.`);
-          console.log(`[updater] Backing up files in update.`);
-          await backupStateForSetupReplacement(updateStatus, updateProgress);
+          logger.sync.info(`[updater] Setup downloaded successfully.`);
 
           updateStatus('Starting Setup');
 
-          setTimeout(async () => {
-            try {
-              // rename the temp-setup-OGI.AppImage to the OpenGameInstaller-Setup.AppImage
-              console.log(
-                `[updater] Renaming setup to OpenGameInstaller-Setup.AppImage`
-              );
-              rmSync('../OpenGameInstaller-Setup.AppImage', { force: true });
-              console.log(
-                `[updater] Moving over setup to OpenGameInstaller-Setup.AppImage`
-              );
-              copyFileSync(
-                '../temp-setup-OGI.AppImage',
-                '../OpenGameInstaller-Setup.AppImage'
-              );
-              rmSync('../temp-setup-OGI.AppImage', { force: true });
-              console.log(
-                `[updater] Copied setup to OpenGameInstaller-Setup.AppImage`
-              );
-
-              // set item +x permissions
-              chmodSync('../OpenGameInstaller-Setup.AppImage', 0o755);
-            } catch (moveError: any) {
-              console.error(
-                '[updater] Failed to move setup:',
-                moveError.message
-              );
-              updateStatus('Update Failed', 'Please try again later');
-              await setTimeoutPromise(3000);
-              process.exit(1);
-            }
-            updateStatus(
-              'Shutting Down OpenGameInstaller',
-              'Please open OpenGameInstaller again'
+          await setTimeoutPromise(500);
+          try {
+            // Replace the old Setup AppImage only after the download is complete.
+            logger.sync.info(
+              `[updater] Renaming setup to OpenGameInstaller-Setup.AppImage`
             );
+            rmSync('../OpenGameInstaller-Setup.AppImage', { force: true });
+            logger.sync.info(
+              `[updater] Moving over setup to OpenGameInstaller-Setup.AppImage`
+            );
+            copyFileSync(
+              '../temp-setup-OGI.AppImage',
+              '../OpenGameInstaller-Setup.AppImage'
+            );
+            rmSync('../temp-setup-OGI.AppImage', { force: true });
+            logger.sync.info(
+              `[updater] Copied setup to OpenGameInstaller-Setup.AppImage`
+            );
+            chmodSync('../OpenGameInstaller-Setup.AppImage', 0o755);
+          } catch (moveError: any) {
+            logger.sync.error(
+              '[updater] Failed to move setup:',
+              moveError.message
+            );
+            updateStatus('Update Failed', 'Please try again later');
             await setTimeoutPromise(3000);
-            process.exit(0);
-          }, 500);
+            resolve({
+              success: false,
+              updated: false,
+              error: moveError.message,
+            });
+            return;
+          }
+          updateStatus(
+            'Shutting Down OpenGameInstaller',
+            'Please open OpenGameInstaller again'
+          );
+          await setTimeoutPromise(3000);
           resolve({ success: true, updated: true });
         }
       } else {
-        console.log(`[updater] No new version available.`);
+        logger.sync.info(`[updater] No new version available.`);
         resolve({ success: true, updated: false });
       }
     } catch (ex) {
-      console.error('[updater] Error while checking for updates: ', ex);
+      logger.sync.error('[updater] Error while checking for updates: ', ex);
       resolve({
         success: false,
         updated: false,

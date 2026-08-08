@@ -1,6 +1,6 @@
 {
   "name": "@ogi-sdk/executor",
-  "version": "1.2.2",
+  "version": "1.4.2",
   "module": "./build/index.mjs",
   "main": "./build/index.cjs",
   "exports": {
@@ -30,8 +30,10 @@
     "typescript": "^5"
   },
   "dependencies": {
-    "string-argv": "^0.3.2",
-    "zod": "^4.4.2"
+    "@ogi-sdk/errors": "^1.0.0",
+    "@ogi-sdk/logger": "^1.0.0",
+    "effect": "^3.22.0",
+    "string-argv": "^0.3.2"
   },
   "description": "Addon process execution and setup helpers for OpenGameInstaller.",
   "license": "MIT",

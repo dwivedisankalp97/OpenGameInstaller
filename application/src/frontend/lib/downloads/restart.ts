@@ -1,284 +1,216 @@
-import {
-  createNotification,
-  type DownloadStatusAndInfo,
-} from '@/frontend/store';
-import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
+import { DownloadError, formatError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
 import { getDownloadPath } from '@/frontend/lib/core/fs';
 import {
   getDownloadItem,
   updateDownloadStatus,
 } from '@/frontend/lib/downloads/lifecycle';
-import { sanitizePathSegment } from '@/frontend/lib/downloads/path';
+import { safeDownloadPath } from '@/frontend/lib/downloads/paths';
+import { electronRpc } from '@/frontend/lib/electron-rpc';
+import {
+  createNotification,
+  type DownloadStatusAndInfo,
+} from '@/frontend/store.svelte';
 
-interface PausedDownloadState {
+const logger = createLogger(LOGGER_PREFIXES.frontend);
+
+export interface PausedDownloadState {
   id: string;
   downloadInfo: DownloadStatusAndInfo;
   pausedAt: number;
   originalDownloadURL?: string;
-  files?: any[];
+  files?: unknown[];
 }
 
-function sanitizeRelativeDownloadPath(path: string, fallback: string): string {
-  const segments = path
-    .replace(/[/\\]+/g, '/')
-    .split('/')
-    .map((segment) => segment.trim())
-    .filter((segment) => segment && segment !== '.' && segment !== '..')
-    .map((segment, index) => sanitizePathSegment(segment, `${fallback}-${index}`));
+const downloadRpc = <A, E>(
+  operation: Effect.Effect<A, E>,
+  download: DownloadStatusAndInfo,
+  message: string
+) =>
+  operation.pipe(
+    Effect.mapError(
+      (cause) =>
+        new DownloadError({
+          message: `${message}: ${formatError(cause)}`,
+          downloadId: download.id,
+          cause,
+        })
+    )
+  );
 
-  return segments.join('/') || sanitizePathSegment(fallback);
-}
-
-async function restartDirectDownload(
+function effectiveDownloadUrl(
   download: DownloadStatusAndInfo
-): Promise<string> {
-  // Prefer the latest resolved URL for Debrid services. Fall back otherwise.
+): string | undefined {
   const downloadURL =
     download.downloadType === 'torrent' || download.downloadType === 'magnet'
       ? download.downloadURL
       : undefined;
-  const effectiveUrl = download.usedDebridService
+  return download.usedDebridService
     ? downloadURL || download.originalDownloadURL
     : download.originalDownloadURL || downloadURL;
+}
 
-  let files: {
-    link: string;
-    path: string;
-    headers?: Record<string, string>;
-  }[] = [];
+function restartDirectDownload(download: DownloadStatusAndInfo) {
+  return Effect.gen(function* () {
+    const effectiveUrl = effectiveDownloadUrl(download);
+    const downloadFiles = download.files?.length ? download.files : undefined;
+    let files: Array<{
+      link: string;
+      path: string;
+      headers?: Record<string, string>;
+    }>;
 
-  const downloadFiles =
-    download.downloadType === 'direct' || download.usedDebridService
-      ? download.files
-      : undefined;
-  const safeDownloadName = sanitizePathSegment(download.name);
-  if (downloadFiles && downloadFiles.length > 0) {
-    // Multi-part download
-    files = downloadFiles.map(
-      (file: {
-        name: string;
-        downloadURL: string;
-        headers?: Record<string, string>;
-      }) => ({
+    if (downloadFiles) {
+      const baseDir = getDownloadPath();
+      files = downloadFiles.map((file) => ({
         link: file.downloadURL,
-        path:
-          getDownloadPath() +
-          '/' +
-          safeDownloadName +
-          '/' +
-          sanitizeRelativeDownloadPath(file.name, 'download-file'),
+        path: file.path ?? safeDownloadPath(baseDir, download.name, file.name),
         headers: file.headers,
-      })
-    );
-  } else if (effectiveUrl) {
-    // Single file download
-    const deriveFilenameFromUrl = (url?: string): string | undefined => {
-      if (!url) return undefined;
-      try {
-        const u = new URL(url);
-        const last = u.pathname.split('/').pop();
-        return last && last.length > 0 ? decodeURIComponent(last) : undefined;
-      } catch (e) {
-        const parts = url.split(/[\\\/]/);
-        return parts.length > 0 ? parts[parts.length - 1] : undefined;
-      }
-    };
-    const urlFilename = deriveFilenameFromUrl(effectiveUrl);
-
-    // If downloadPath is a full file path (not just a directory), prefer it to maintain exact continuity
-    const isFilePath =
-      typeof download.downloadPath === 'string' &&
-      !download.downloadPath.endsWith('/') &&
-      !download.downloadPath.endsWith('\\');
-
-    let targetPath: string;
-    if (isFilePath) {
-      targetPath = download.downloadPath;
-    } else {
-      // Choose a filename that preserves the extension from the URL if present
-      // If download.filename lacks an extension but the URL has one, use the URL-based name
-      const downloadFilename =
-        download.downloadType === 'torrent' ||
-        download.downloadType === 'magnet'
-          ? download.filename
-          : undefined;
-      const filenameHasExt =
-        !!downloadFilename && /\.[A-Za-z0-9]{1,8}$/.test(downloadFilename);
-      const chosenFilename =
+      }));
+    } else if (effectiveUrl) {
+      const urlFilename = yield* Effect.sync(() => {
+        try {
+          const url = new URL(effectiveUrl);
+          const last = url.pathname.split('/').pop();
+          return last ? decodeURIComponent(last) : undefined;
+        } catch {
+          return undefined;
+        }
+      });
+      const isFilePath =
+        typeof download.downloadPath === 'string' &&
+        !download.downloadPath.endsWith('/') &&
+        !download.downloadPath.endsWith('\\');
+      const filename =
         (urlFilename && /\.[A-Za-z0-9]{1,8}$/.test(urlFilename)
           ? urlFilename
-          : undefined) ||
-        (filenameHasExt ? downloadFilename : undefined) ||
-        downloadFilename ||
-        urlFilename ||
-        'download';
-      targetPath =
-        getDownloadPath() +
-        '/' +
-        safeDownloadName +
-        '/' +
-        sanitizePathSegment(chosenFilename);
-    }
-    files = [
-      {
-        link: effectiveUrl,
-        path: targetPath,
-      },
-    ];
-  } else {
-    throw new Error('No download URL available for restart');
-  }
-
-  console.log('Restarting direct download with files:', files);
-  console.log('Download part:', download.part);
-  console.log('Download total parts:', download.totalParts);
-  return await window.electronAPI.ddl.download(files, download.part);
-}
-
-async function restartTorrentDownload(
-  download: DownloadStatusAndInfo
-): Promise<string> {
-  // For torrent/magnet restarts, prefer the latest link if Debrid provided a new one.
-  const downloadURL =
-    download.downloadType === 'torrent' || download.downloadType === 'magnet'
-      ? download.downloadURL
-      : undefined;
-  const effectiveUrl = download.usedDebridService
-    ? downloadURL || download.originalDownloadURL
-    : download.originalDownloadURL || downloadURL;
-  if (!effectiveUrl) {
-    throw new Error('No torrent URL available for restart');
-  }
-
-  // Generate a safe filename fallback
-  let filename =
-    download.downloadType === 'torrent' || download.downloadType === 'magnet'
-      ? download.filename
-      : undefined;
-  if (!filename) {
-    if (download.downloadType === 'magnet') {
-      // For magnet links, extract name from the magnet URI or use a generic name
-      const magnetMatch = effectiveUrl.match(/dn=([^&]*)/);
-      if (magnetMatch) {
-        filename = decodeURIComponent(magnetMatch[1]);
-      } else {
-        filename = download.name || 'torrent_download';
-      }
+          : 'filename' in download
+            ? download.filename
+            : undefined) ?? 'download';
+      files = [
+        {
+          link: effectiveUrl,
+          path: isFilePath
+            ? download.downloadPath
+            : safeDownloadPath(getDownloadPath(), download.name, filename),
+        },
+      ];
     } else {
-      // For torrent files, try to extract filename from URL
-      const urlParts = effectiveUrl.split(/[\\/]/);
-      const lastPart = urlParts[urlParts.length - 1];
-      if (lastPart && lastPart.includes('.')) {
-        filename = lastPart;
-      } else {
-        filename = download.name || 'torrent_download';
-      }
+      return yield* Effect.fail(
+        new DownloadError({
+          message: 'No download URL available for restart',
+          downloadId: download.id,
+        })
+      );
     }
-  }
 
-  const path =
-    getDownloadPath() +
-    '/' +
-    sanitizePathSegment(download.name) +
-    '/' +
-    sanitizePathSegment(filename);
-
-  console.log('Restarting torrent download:', effectiveUrl, 'to path:', path);
-
-  if (download.downloadType === 'torrent') {
-    return await window.electronAPI.torrent.downloadTorrent(effectiveUrl, path);
-  } else if (download.downloadType === 'magnet') {
-    return await window.electronAPI.torrent.downloadMagnet(effectiveUrl, path);
-  } else {
-    throw new Error(
-      `Unsupported torrent download type: ${download.downloadType}`
+    const handshake = yield* downloadRpc(
+      electronRpc.ddl.download(files, download.part),
+      download,
+      'Failed to restart direct download'
     );
-  }
+    return handshake.id;
+  });
 }
 
-export async function restartDownload(
+function restartTorrentDownload(download: DownloadStatusAndInfo) {
+  return Effect.gen(function* () {
+    const effectiveUrl = effectiveDownloadUrl(download);
+    if (!effectiveUrl) {
+      return yield* Effect.fail(
+        new DownloadError({
+          message: 'No torrent URL available for restart',
+          downloadId: download.id,
+        })
+      );
+    }
+    if (
+      download.downloadType !== 'torrent' &&
+      download.downloadType !== 'magnet'
+    ) {
+      return yield* Effect.fail(
+        new DownloadError({
+          message: `Unsupported torrent download type: ${download.downloadType}`,
+          downloadId: download.id,
+        })
+      );
+    }
+
+    const persistedFilePath = download.files?.[0]?.path;
+    const folderPath =
+      download.downloadPath.endsWith('/') ||
+      download.downloadPath.endsWith('\\')
+        ? download.downloadPath
+        : persistedFilePath
+          ? persistedFilePath.replace(/[/\\][^/\\]+$/, '/')
+          : safeDownloadPath(getDownloadPath(), download.name);
+    const path = folderPath;
+    const operation =
+      download.downloadType === 'torrent'
+        ? electronRpc.torrent.downloadTorrent(effectiveUrl, path)
+        : electronRpc.torrent.downloadMagnet(effectiveUrl, path);
+    const handshake = yield* downloadRpc(
+      operation,
+      download,
+      'Failed to restart torrent download'
+    );
+    return handshake.id;
+  });
+}
+
+export function restartDownload(
   pausedState: PausedDownloadState,
   pausedDownloadStates: Map<string, PausedDownloadState>
-): Promise<boolean> {
+) {
   let newDownloadId = '';
-  try {
-    const latestDownload = getDownloadItem(pausedState.id);
-    if (!latestDownload) {
-      console.warn(
-        'Skipping restart for missing download state:',
-        pausedState.id
-      );
-      return false;
-    }
+  return Effect.gen(function* () {
+    const latest = getDownloadItem(pausedState.id);
+    if (!latest) return false;
 
-    const download = { ...pausedState.downloadInfo, ...latestDownload };
-    console.log('Restarting download:', download.name);
-
-    // Generate new download ID to avoid conflicts
+    const download = { ...pausedState.downloadInfo, ...latest };
     newDownloadId = Math.random().toString(36).substring(7);
-
-    // Clean up old paused state
     pausedDownloadStates.delete(pausedState.id);
-
-    // Update the download with new ID
     updateDownloadStatus(pausedState.id, {
       id: newDownloadId,
       status: 'downloading',
       progress: download.progress || 0,
     });
 
-    let newActualDownloadId: string;
-
-    // Restart based on download type
-    if (download.downloadType === 'direct' || download.usedDebridService) {
-      newActualDownloadId = await restartDirectDownload(download);
-    } else if (
-      download.downloadType === 'torrent' ||
-      download.downloadType === 'magnet'
-    ) {
-      newActualDownloadId = await restartTorrentDownload(download);
-    } else {
-      throw new Error(`Unsupported download type: ${download.downloadType}`);
-    }
-
-    // Update with the actual download ID returned by the backend
-    updateDownloadStatus(newDownloadId, { id: newActualDownloadId });
-
+    const actualId =
+      download.downloadType === 'direct' || download.usedDebridService
+        ? yield* restartDirectDownload(download)
+        : download.downloadType === 'torrent' ||
+            download.downloadType === 'magnet'
+          ? yield* restartTorrentDownload(download)
+          : yield* Effect.fail(
+              new DownloadError({
+                message: `Unsupported download type: ${download.downloadType}`,
+                downloadId: download.id,
+              })
+            );
+    updateDownloadStatus(newDownloadId, { id: actualId });
     createNotification({
       id: Math.random().toString(36).substring(2, 9),
       type: 'info',
       message: `Restarted download: ${download.name}`,
     });
-
     return true;
-  } catch (error) {
-    console.error('Error restarting download:', error);
-    const errorMessage = normalizeErrorMessage(
-      error,
-      'Failed to restart download'
-    );
-
-    // Use newDownloadId instead of stale pausedState.id
-    if (newDownloadId) {
-      updateDownloadStatus(newDownloadId, {
-        status: 'error',
-        error: errorMessage,
-      });
-    } else {
-      updateDownloadStatus(pausedState.id, {
-        status: 'error',
-        error: errorMessage,
-      });
-    }
-
-    createNotification({
-      id: Math.random().toString(36).substring(2, 9),
-      type: 'error',
-      message:
-        `Failed to restart download: ${pausedState.downloadInfo.name}. ` +
-        errorMessage,
-    });
-
-    return false;
-  }
+  }).pipe(
+    Effect.catchAll((error) =>
+      Effect.sync(() => {
+        logger.sync.error('Error restarting download:', error);
+        updateDownloadStatus(newDownloadId || pausedState.id, {
+          status: 'error',
+          error: 'Failed to restart download',
+        });
+        createNotification({
+          id: Math.random().toString(36).substring(2, 9),
+          type: 'error',
+          message: `Failed to restart download: ${pausedState.downloadInfo.name}`,
+        });
+        return false;
+      })
+    )
+  );
 }

@@ -1,14 +1,36 @@
 /**
  * Library file operations
  */
-import { join } from 'path';
-import * as fs from 'fs';
+
 import type { LibraryInfo } from '@ogi-sdk/connect';
+import { GameNotFound } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import * as fs from 'fs';
+import { dirname, join } from 'path';
 import { __dirname } from '@/electron/manager/manager.paths.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
 
 export function getLibraryPath(appID: number): string {
   return join(__dirname, `library/${appID}.json`);
 }
+
+const writeJsonAtomic = (filePath: string, value: unknown): void => {
+  fs.mkdirSync(dirname(filePath), { recursive: true });
+  const temporary = `${filePath}.ogi-${process.pid}-${Date.now()}.tmp`;
+  try {
+    const descriptor = fs.openSync(temporary, 'w');
+    try {
+      fs.writeFileSync(descriptor, JSON.stringify(value, null, 2));
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    fs.renameSync(temporary, filePath);
+  } finally {
+    if (fs.existsSync(temporary)) fs.rmSync(temporary, { force: true });
+  }
+};
 
 export function loadLibraryInfo(appID: number): LibraryInfo | null {
   const appPath = getLibraryPath(appID);
@@ -21,21 +43,45 @@ export function loadLibraryInfo(appID: number): LibraryInfo | null {
 export function loadLibraryInfoOrThrow(appID: number): LibraryInfo {
   const appInfo = loadLibraryInfo(appID);
   if (!appInfo) {
-    throw new Error(`Game not found: ${appID}`);
+    throw new GameNotFound({ gameId: appID });
   }
   return appInfo;
 }
 
 export function saveLibraryInfo(appID: number, data: LibraryInfo): void {
-  const appPath = getLibraryPath(appID);
-  fs.writeFileSync(appPath, JSON.stringify(data, null, 2));
+  writeJsonAtomic(getLibraryPath(appID), data);
 }
+
+const activeLibraryRemovalTombstones = new Set<string>();
+
+const recoverLibraryTransactions = (libraryDir: string): void => {
+  for (const file of fs.readdirSync(libraryDir)) {
+    const removing = file.match(/^(\d+\.json)\.ogi-removing-(\d+)-\d+$/);
+    if (removing) {
+      const tombstonePath = join(libraryDir, file);
+      if (activeLibraryRemovalTombstones.has(tombstonePath)) continue;
+      const appPath = join(libraryDir, removing[1]);
+      const appID = Number.parseInt(removing[1], 10);
+      if (fs.existsSync(appPath)) {
+        fs.rmSync(tombstonePath, { force: true });
+      } else {
+        fs.renameSync(tombstonePath, appPath);
+        addToInternalsApps(appID);
+      }
+      continue;
+    }
+    if (/^\d+\.json\.ogi-deleted-\d+-\d+$/.test(file)) {
+      fs.rmSync(join(libraryDir, file), { force: true });
+    }
+  }
+};
 
 export function ensureLibraryDir(): void {
   const libraryDir = join(__dirname, 'library');
   if (!fs.existsSync(libraryDir)) {
     fs.mkdirSync(libraryDir, { recursive: true });
   }
+  recoverLibraryTransactions(libraryDir);
 }
 
 export function ensureInternalsDir(): void {
@@ -50,7 +96,10 @@ export function getAllLibraryFiles(): LibraryInfo[] {
   if (!fs.existsSync(libraryDir)) {
     return [];
   }
-  const files = fs.readdirSync(libraryDir);
+  recoverLibraryTransactions(libraryDir);
+  const files = fs
+    .readdirSync(libraryDir)
+    .filter((file) => /^\d+\.json$/.test(file));
   const apps: LibraryInfo[] = [];
   for (const file of files) {
     const data = fs.readFileSync(join(libraryDir, file), 'utf-8');
@@ -64,6 +113,64 @@ export function removeLibraryFile(appID: number): void {
   if (fs.existsSync(appPath)) {
     fs.unlinkSync(appPath);
   }
+}
+
+export type LibraryRemovalTransaction = {
+  commit: () => void;
+  rollback: () => void;
+};
+
+export function stageLibraryRemoval(appID: number): LibraryRemovalTransaction {
+  const appPath = getLibraryPath(appID);
+  const transactionId = `${process.pid}-${Date.now()}`;
+  const tombstonePath = `${appPath}.ogi-removing-${transactionId}`;
+  const deletedPath = `${appPath}.ogi-deleted-${transactionId}`;
+  const originalApps = loadInternalsApps();
+  fs.renameSync(appPath, tombstonePath);
+  activeLibraryRemovalTombstones.add(tombstonePath);
+  try {
+    saveInternalsApps(originalApps.filter((candidate) => candidate !== appID));
+  } catch (cause) {
+    activeLibraryRemovalTombstones.delete(tombstonePath);
+    fs.renameSync(tombstonePath, appPath);
+    throw cause;
+  }
+
+  let settled = false;
+  return {
+    commit: () => {
+      if (settled) return;
+      let cleanupPath = tombstonePath;
+      try {
+        fs.renameSync(tombstonePath, deletedPath);
+        cleanupPath = deletedPath;
+      } catch (cause) {
+        logger.sync.warn('[library] Could not mark deletion tombstone', cause);
+      }
+      settled = true;
+      activeLibraryRemovalTombstones.delete(tombstonePath);
+      try {
+        fs.rmSync(cleanupPath, { force: true });
+      } catch (cause) {
+        logger.sync.warn(
+          '[library] Could not remove deletion tombstone',
+          cause
+        );
+      }
+    },
+    rollback: () => {
+      if (settled) return;
+      fs.renameSync(tombstonePath, appPath);
+      try {
+        addToInternalsApps(appID);
+      } catch (cause) {
+        fs.renameSync(appPath, tombstonePath);
+        throw cause;
+      }
+      activeLibraryRemovalTombstones.delete(tombstonePath);
+      settled = true;
+    },
+  };
 }
 
 export function getInternalsAppsPath(): string {
@@ -80,8 +187,7 @@ export function loadInternalsApps(): number[] {
 
 export function saveInternalsApps(appIDs: number[]): void {
   ensureInternalsDir();
-  const appsPath = getInternalsAppsPath();
-  fs.writeFileSync(appsPath, JSON.stringify(appIDs, null, 2));
+  writeJsonAtomic(getInternalsAppsPath(), appIDs);
 }
 
 export function addToInternalsApps(appID: number): void {

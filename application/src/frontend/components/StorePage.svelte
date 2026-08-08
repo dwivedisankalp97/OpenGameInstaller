@@ -1,382 +1,363 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import sanitizeHtml from 'sanitize-html';
-  import {
-    fetchAddonsWithConfigure,
-    addonServer,
-    findAddonsSupportingStorefront,
-    isAddonEventAvailable,
-    runTask,
-    startDownload,
-    withTimeout,
-    type SearchResultWithAddon,
-  } from '@/frontend/utils';
-  import {
-    createNotification,
-    currentStorePageOpened,
-    currentStorePageOpenedStorefront,
-    gameFocused,
-    launchGameTrigger,
-    selectedView,
-    viewOpenedWhenChanged,
-    currentDownloads,
-  } from '@/frontend/store';
-  import type { LibraryInfo, SearchResult, StoreData } from '@ogi-sdk/connect';
-  import AddonPicture from '@/frontend/components/AddonPicture.svelte';
-  import Modal from '@/frontend/components/modal/Modal.svelte';
-  import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
-  import HeaderModal from '@/frontend/components/modal/HeaderModal.svelte';
-  import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
-  import TextModal from '@/frontend/components/modal/TextModal.svelte';
-  import { fly, slide } from 'svelte/transition';
-  import { supportsStorefront } from '@/lib/storefronts';
+import type { LibraryInfo, SearchResult, StoreData } from '@ogi-sdk/connect';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { onMount } from 'svelte';
+import { fly, slide } from 'svelte/transition';
+import AddonPicture from '@/frontend/components/AddonPicture.svelte';
+import HeaderModal from '@/frontend/components/modal/HeaderModal.svelte';
+import Modal from '@/frontend/components/modal/Modal.svelte';
+import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
+import TextModal from '@/frontend/components/modal/TextModal.svelte';
+import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { electronRpc } from '@/frontend/lib/electron-rpc';
+import {
+  createNotification,
+  currentDownloads,
+  currentStorePageOpened,
+  currentStorePageOpenedStorefront,
+  gameFocused,
+  launchGameTrigger,
+  selectedView,
+  viewOpenedWhenChanged,
+} from '@/frontend/store.svelte';
+import {
+  addonServer,
+  fetchAddonsWithConfigure,
+  findAddonsSupportingStorefront,
+  isAddonEventAvailable,
+  runTask,
+  type SearchResultWithAddon,
+  startDownload,
+} from '@/frontend/utils';
+import { supportsStorefront } from '@/lib/storefronts';
 
-  interface Props {
-    appID: number;
-    storefront: string;
+const logger = createLogger(LOGGER_PREFIXES.frontend);
+
+interface Props {
+  appID: number;
+  storefront: string;
+}
+
+let { appID, storefront }: Props = $props();
+
+let results: SearchResultWithAddon[] = $state([]);
+let gameData: StoreData | undefined = $state();
+let loading = $state(true);
+let queryingSources = $state(false);
+let selectedResult: SearchResultWithAddon | undefined = $state();
+let isOnline = $state(true);
+function queuePositionLabel(position?: number) {
+  if (!position || position <= 1) return '';
+  return position >= 999 ? 'Waiting in queue' : `Queue position: ${position}`;
+}
+
+function hasDeterminateProgress(progress: number): boolean {
+  return Number.isFinite(progress);
+}
+
+function processingStatus(phase: string | undefined, progress: number): string {
+  const label = phase ?? 'Processing files';
+  return hasDeterminateProgress(progress)
+    ? `${label} ${Math.round(progress * 100)}%`
+    : `${label}...`;
+}
+
+let loadingAddons: Map<string, string> = $state(new Map());
+let emptyAddons: Set<string> = $state(new Set());
+let collapsedAddons: Set<string> = $state(new Set());
+let originalFilePath: string | undefined = $derived.by(() => {
+  try {
+    if (alreadyOwns) {
+      const libraryEntryUnSerialized = window.electronAPI.fs.read(
+        './library/' + appID + '.json'
+      );
+      if (libraryEntryUnSerialized) {
+        const libraryEntry = JSON.parse(libraryEntryUnSerialized);
+        return libraryEntry.cwd;
+      }
+    }
+    return undefined;
+  } catch (ex) {
+    logger.sync.error(ex);
+    return undefined;
   }
+});
 
-  let { appID, storefront }: Props = $props();
-
-  let results: SearchResultWithAddon[] = $state([]);
-  let gameData: StoreData | undefined = $state();
-  let loading = $state(true);
-  let queryingSources = $state(false);
-  let selectedResult: SearchResultWithAddon | undefined = $state();
-  let isOnline = $state(true);
-  const ADDON_SEARCH_TIMEOUT_MS = 30_000;
-  function queuePositionLabel(position?: number) {
-    if (!position || position <= 1) return '';
-    return position >= 999 ? 'Waiting in queue' : `Queue position: ${position}`;
+let originalExecutable: string | undefined = $derived.by(() => {
+  try {
+    if (alreadyOwns) {
+      const libraryEntryUnSerialized = window.electronAPI.fs.read(
+        './library/' + appID + '.json'
+      );
+      if (libraryEntryUnSerialized) {
+        const libraryEntry = JSON.parse(libraryEntryUnSerialized);
+        return libraryEntry.launchExecutable;
+      }
+    }
+    return undefined;
+  } catch (ex) {
+    logger.sync.error(ex);
+    return undefined;
   }
+});
 
-  let loadingAddons: Map<string, string> = $state(new Map());
-  let emptyAddons: Set<string> = $state(new Set());
-  let collapsedAddons: Set<string> = $state(new Set());
-  let originalFilePath: string | undefined = $derived.by(() => {
-    try {
-      if (alreadyOwns) {
-        const libraryEntryUnSerialized = window.electronAPI.fs.read(
-          './library/' + appID + '.json'
-        );
-        if (libraryEntryUnSerialized) {
-          const libraryEntry = JSON.parse(libraryEntryUnSerialized);
-          return libraryEntry.cwd;
-        }
+let libraryInfo: LibraryInfo | undefined = $derived.by(() => {
+  try {
+    if (alreadyOwns) {
+      const libraryEntryUnSerialized = window.electronAPI.fs.read(
+        './library/' + appID + '.json'
+      );
+      if (libraryEntryUnSerialized) {
+        return JSON.parse(libraryEntryUnSerialized) as LibraryInfo;
       }
-      return undefined;
-    } catch (ex) {
-      console.error(ex);
-      return undefined;
     }
-  });
-
-  let originalExecutable: string | undefined = $derived.by(() => {
-    try {
-      if (alreadyOwns) {
-        const libraryEntryUnSerialized = window.electronAPI.fs.read(
-          './library/' + appID + '.json'
-        );
-        if (libraryEntryUnSerialized) {
-          const libraryEntry = JSON.parse(libraryEntryUnSerialized);
-          return libraryEntry.launchExecutable;
-        }
-      }
-      return undefined;
-    } catch (ex) {
-      console.error(ex);
-      return undefined;
-    }
-  });
-
-  let libraryInfo: LibraryInfo | undefined = $derived.by(() => {
-    try {
-      if (alreadyOwns) {
-        const libraryEntryUnSerialized = window.electronAPI.fs.read(
-          './library/' + appID + '.json'
-        );
-        if (libraryEntryUnSerialized) {
-          return JSON.parse(libraryEntryUnSerialized) as LibraryInfo;
-        }
-      }
-      return undefined;
-    } catch (ex) {
-      console.error(ex);
-      return undefined;
-    }
-  });
-  let sanitizedDescription = $derived.by(() =>
-    sanitizeHtml(gameData?.description ?? '', {
-      allowedTags: [
-        ...sanitizeHtml.defaults.allowedTags,
-        'img',
-        'h1',
-        'h2',
-        'h3',
-        'h4',
-        'h5',
-        'h6',
-        'figure',
-        'figcaption',
-      ],
-      allowedAttributes: {
-        a: ['href', 'name', 'target', 'rel'],
-        img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
-      },
-      allowedSchemes: ['http', 'https', 'mailto'],
-      allowedSchemesByTag: {
-        img: ['http', 'https'],
-      },
-      transformTags: {
-        a: sanitizeHtml.simpleTransform('a', {
-          rel: 'noopener noreferrer',
-          target: '_blank',
-        }),
-        img: sanitizeHtml.simpleTransform('img', {
-          loading: 'lazy',
-        }),
-      },
-    })
-  );
-
-  let alreadyOwns = $state(false);
-
-  // Check for active downloads for this game
-  let activeDownload = $derived(
-    $currentDownloads.find(
-      (download) => download.appID === appID && download.status !== 'error'
-    )
-  );
-
-  // Helper function to format download speed
-  function formatSpeed(speed: number): string {
-    if (speed < 1024) {
-      return speed.toFixed(0) + ' B/s';
-    } else if (speed < 1024 * 1024) {
-      return (speed / 1024).toFixed(2) + ' KB/s';
-    } else {
-      return (speed / (1024 * 1024)).toFixed(2) + ' MB/s';
-    }
+    return undefined;
+  } catch (ex) {
+    logger.sync.error(ex);
+    return undefined;
   }
+});
 
-  // Helper function to format file size
-  function formatSize(size: number): string {
-    if (size < 1024) {
-      return size + ' B';
-    } else if (size < 1024 * 1024) {
-      return (size / 1024).toFixed(2) + ' KB';
-    } else if (size < 1024 * 1024 * 1024) {
-      return (size / (1024 * 1024)).toFixed(2) + ' MB';
-    } else {
-      return (size / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
-    }
+let alreadyOwns = $state(false);
+
+// Check for active downloads for this game
+let activeDownload = $derived(
+  $currentDownloads.find(
+    (download) => download.appID === appID && download.status !== 'error'
+  )
+);
+
+// Helper function to format download speed
+function formatSpeed(speed: number): string {
+  if (speed < 1024) {
+    return speed.toFixed(0) + ' B/s';
+  } else if (speed < 1024 * 1024) {
+    return (speed / 1024).toFixed(2) + ' KB/s';
+  } else {
+    return (speed / (1024 * 1024)).toFixed(2) + ' MB/s';
   }
+}
 
-  onMount(async () => {
-    isOnline = await window.electronAPI.app.isOnline();
-    if (!isOnline) {
-      loading = false;
-      return;
-    }
+// Helper function to format file size
+function formatSize(size: number): string {
+  if (size < 1024) {
+    return size + ' B';
+  } else if (size < 1024 * 1024) {
+    return (size / 1024).toFixed(2) + ' KB';
+  } else if (size < 1024 * 1024 * 1024) {
+    return (size / (1024 * 1024)).toFixed(2) + ' MB';
+  } else {
+    return (size / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  }
+}
 
-    try {
-      await loadCustomStoreData();
-    } catch (ex) {
-      console.error(ex);
-      createNotification({
-        id: Math.random().toString(36).substring(7),
-        message: `Failed to fetch store page`,
-        type: 'error',
-      });
-      currentStorePageOpened.set(undefined);
-      currentStorePageOpenedStorefront.set(undefined);
-    }
-  });
-
-  // Group results by addon
-  let resultsByAddon = $derived.by(() => {
-    const grouped: Array<{
-      addonId: string;
-      addonName: string;
-      results: SearchResultWithAddon[];
-    }> = [];
-
-    const addonMap = new Map<string, SearchResultWithAddon[]>();
-
-    results.forEach((result) => {
-      if (!addonMap.has(result.addonSource)) {
-        addonMap.set(result.addonSource, []);
-      }
-      addonMap.get(result.addonSource)!.push(result);
-    });
-
-    addonMap.forEach((results, addonId) => {
-      grouped.push({
-        addonId,
-        addonName: results[0].addonName,
-        results,
-      });
-    });
-
-    return grouped;
-  });
-
-  async function loadCustomStoreData() {
-    results = [];
-    alreadyOwns = window.electronAPI.fs.exists('./library/' + appID + '.json');
-    originalExecutable = window.electronAPI.fs.read(
-      './library/' + appID + '.json'
-    );
-    if (alreadyOwns && originalExecutable) {
-      originalExecutable = JSON.parse(originalExecutable).launchExecutable;
-    } else {
-      originalExecutable = undefined;
-    }
-    const detailAddons = await findAddonsSupportingStorefront(
-      storefront,
-      'game-details'
-    );
-    let response: StoreData | undefined;
-    for (const addon of detailAddons) {
-      try {
-        response = (await addonServer.addon(addon.id).gameDetails({
-          appID,
-          storefront,
-        })) as StoreData | undefined;
-      } catch (error) {
-        console.error(`Failed to load game details from ${addon.id}:`, error);
-        continue;
-      }
-      if (response) break;
-    }
-
-    gameData = response;
+onMount(async () => {
+  isOnline = await runFrontendEffect(electronRpc.app.isOnline());
+  if (!isOnline) {
     loading = false;
+    return;
+  }
 
-    // Fetch search results for custom store
-    // if (alreadyOwns) return;
+  try {
+    await loadCustomStoreData();
+  } catch (ex) {
+    logger.sync.error(ex);
+    createNotification({
+      id: Math.random().toString(36).substring(7),
+      message: `Failed to fetch store page`,
+      type: 'error',
+    });
+    currentStorePageOpened.set(undefined);
+    currentStorePageOpenedStorefront.set(undefined);
+  }
+});
 
-    let addons = await fetchAddonsWithConfigure();
-    queryingSources = true;
+// Group results by addon
+let resultsByAddon = $derived.by(() => {
+  const grouped: Array<{
+    addonId: string;
+    addonName: string;
+    results: SearchResultWithAddon[];
+  }> = [];
 
-    if (addons.length === 0) {
-      queryingSources = false;
-      return;
+  const addonMap = new Map<string, SearchResultWithAddon[]>();
+
+  results.forEach((result) => {
+    if (!addonMap.has(result.addonSource)) {
+      addonMap.set(result.addonSource, []);
+    }
+    addonMap.get(result.addonSource)!.push(result);
+  });
+
+  addonMap.forEach((results, addonId) => {
+    grouped.push({
+      addonId,
+      addonName: results[0].addonName,
+      results,
+    });
+  });
+
+  return grouped;
+});
+
+async function loadCustomStoreData() {
+  results = [];
+  alreadyOwns = window.electronAPI.fs.exists('./library/' + appID + '.json');
+  originalExecutable = window.electronAPI.fs.read(
+    './library/' + appID + '.json'
+  );
+  if (alreadyOwns && originalExecutable) {
+    originalExecutable = JSON.parse(originalExecutable).launchExecutable;
+  } else {
+    originalExecutable = undefined;
+  }
+  const detailAddons = await runFrontendEffect(
+    findAddonsSupportingStorefront(storefront, 'game-details')
+  );
+  let response: StoreData | undefined;
+  for (const addon of detailAddons) {
+    try {
+      response = (await addonServer.addon(addon.id).gameDetails({
+        appID,
+        storefront,
+      })) as StoreData | undefined;
+    } catch (error) {
+      logger.sync.error(`Failed to load game details from ${addon.id}:`, error);
+      continue;
+    }
+    if (response) break;
+  }
+
+  gameData = response;
+  loading = false;
+
+  // Fetch search results for custom store
+  // if (alreadyOwns) return;
+
+  let addons = await runFrontendEffect(fetchAddonsWithConfigure());
+  queryingSources = true;
+
+  if (addons.length === 0) {
+    queryingSources = false;
+    return;
+  }
+
+  // Reset loading states
+  loadingAddons = new Map(
+    addons
+      .map((addon): [string, string] => [addon.id, addon.name])
+      .sort((a, b) => a[1].localeCompare(b[1]))
+  );
+  emptyAddons = new Set();
+
+  const searchPromises = [];
+  for (const addon of addons) {
+    if (!supportsStorefront(addon.storefronts, storefront)) {
+      loadingAddons.delete(addon.id);
+      continue;
     }
 
-    // Reset loading states
-    loadingAddons = new Map(addons.map((addon) => [addon.id, addon.name]));
-    emptyAddons = new Set();
+    if (!isAddonEventAvailable(addon, 'search')) {
+      loadingAddons.delete(addon.id);
+      continue;
+    }
 
-    const searchPromises = [];
-    for (const addon of addons) {
-      if (!supportsStorefront(addon.storefronts, storefront)) {
-        loadingAddons.delete(addon.id);
-        continue;
-      }
+    searchPromises.push(
+      (
+        addonServer.addon(addon.id).search({
+          appID: appID,
+          storefront: storefront,
+          for: alreadyOwns ? 'task' : 'game',
+        }) as Promise<SearchResult[]>
+      )
+        .then((searchResults = []) => {
+          const mappedResults = searchResults.map((result: SearchResult) => {
+            return {
+              ...result,
+              coverImage: gameData?.coverImage ?? '',
+              capsuleImage: gameData?.capsuleImage ?? '',
+              name: result.name,
+              addonSource: addon.id,
+              addonName: addon.name,
+              storefront: storefront,
+            };
+          });
 
-      if (!isAddonEventAvailable(addon, 'search')) {
-        loadingAddons.delete(addon.id);
-        continue;
-      }
+          if (mappedResults.length > 0) {
+            // Remove from loading set immediately for addons with results
+            loadingAddons.delete(addon.id);
+            loadingAddons = new Map(loadingAddons);
 
-      searchPromises.push(
-        withTimeout(
-          addonServer.addon(addon.id).search({
-            appID: appID,
-            storefront: storefront,
-            for: alreadyOwns ? 'task' : 'game',
-          }) as Promise<SearchResult[]>,
-          ADDON_SEARCH_TIMEOUT_MS,
-          `${addon.name} source search`
-        )
-          .then((searchResults = []) => {
-            const mappedResults = searchResults.map((result: SearchResult) => {
-              return {
-                ...result,
-                coverImage: gameData?.coverImage ?? '',
-                capsuleImage: gameData?.capsuleImage ?? '',
-                name: result.name,
-                addonSource: addon.id,
-                addonName: addon.name,
-                storefront: storefront,
-              };
-            });
+            results = [...results, ...mappedResults];
+          } else {
+            // For empty results, add to empty set and animate out after delay
+            emptyAddons.add(addon.id);
+            emptyAddons = new Set(emptyAddons);
 
-            if (mappedResults.length > 0) {
-              // Remove from loading set immediately for addons with results
+            setTimeout(() => {
               loadingAddons.delete(addon.id);
               loadingAddons = new Map(loadingAddons);
 
-              results = [...results, ...mappedResults];
-            } else {
-              // For empty results, add to empty set and animate out after delay
-              emptyAddons.add(addon.id);
-              emptyAddons = new Set(emptyAddons);
-
+              // Clean up empty addon after another delay
               setTimeout(() => {
-                loadingAddons.delete(addon.id);
-                loadingAddons = new Map(loadingAddons);
+                emptyAddons.delete(addon.id);
+                emptyAddons = new Set(emptyAddons);
+              }, 300);
+            }, 1000);
+          }
+        })
+        .catch((ex) => {
+          // Remove from loading set even on error
+          loadingAddons.delete(addon.id);
+          loadingAddons = new Map(loadingAddons);
+          logger.sync.error(ex);
+        })
+    );
+  }
+  await Promise.allSettled(searchPromises);
+  queryingSources = false;
+  // Ensure all addons are removed from loading state
+  loadingAddons = new Map();
+}
 
-                // Clean up empty addon after another delay
-                setTimeout(() => {
-                  emptyAddons.delete(addon.id);
-                  emptyAddons = new Set(emptyAddons);
-                }, 300);
-              }, 1000);
-            }
-          })
-          .catch((ex) => {
-            // Remove from loading set even on error
-            loadingAddons.delete(addon.id);
-            loadingAddons = new Map(loadingAddons);
-            console.error(ex);
-          })
-      );
-    }
-    await Promise.allSettled(searchPromises);
-    queryingSources = false;
-    // Ensure all addons are removed from loading state
-    loadingAddons = new Map();
+function playGame() {
+  if (!gameData) return;
+
+  const gameID = (gameData as StoreData).appID;
+
+  selectedView.set('library');
+  viewOpenedWhenChanged.set('library');
+  currentStorePageOpened.set(undefined);
+  currentStorePageOpenedStorefront.set(undefined);
+  gameFocused.set(gameID);
+  setTimeout(() => {
+    launchGameTrigger.set(gameID);
+  }, 5);
+}
+
+function showSourceInfo(result: SearchResultWithAddon) {
+  selectedResult = result;
+}
+
+function handleDownloadClick(result: SearchResultWithAddon, event: MouseEvent) {
+  // Check if there's already an active download for this game
+  if (activeDownload) {
+    createNotification({
+      id: Math.random().toString(36).substring(7),
+      message: `Download already in progress for ${gameData?.name}`,
+      type: 'warning',
+    });
+    return;
   }
 
-  function playGame() {
-    if (!gameData) return;
-
-    const gameID = (gameData as StoreData).appID;
-
-    selectedView.set('library');
-    viewOpenedWhenChanged.set('library');
-    currentStorePageOpened.set(undefined);
-    currentStorePageOpenedStorefront.set(undefined);
-    gameFocused.set(gameID);
-    setTimeout(() => {
-      launchGameTrigger.set(gameID);
-    }, 5);
-  }
-
-  function showSourceInfo(result: SearchResultWithAddon) {
-    selectedResult = result;
-  }
-
-  function handleDownloadClick(
-    result: SearchResultWithAddon,
-    event: MouseEvent
-  ) {
-    // Check if there's already an active download for this game
-    if (activeDownload) {
-      createNotification({
-        id: Math.random().toString(36).substring(7),
-        message: `Download already in progress for ${gameData?.name}`,
-        type: 'warning',
-      });
-      return;
-    }
-
-    // Proceed with download
-    if (result.downloadType === 'task') {
-      runTask(result, alreadyOwns ? originalFilePath || '' : '', libraryInfo);
-    } else {
+  // Proceed with download
+  if (result.downloadType === 'task') {
+    void runFrontendEffect(
+      runTask(result, alreadyOwns ? originalFilePath || '' : '', libraryInfo)
+    );
+  } else {
+    void runFrontendEffect(
       startDownload(
         {
           ...result,
@@ -384,61 +365,60 @@
         },
         appID,
         event
-      );
+      )
+    );
+  }
+}
+
+function closeInfoModal() {
+  selectedResult = undefined;
+}
+
+async function viewInLibrary() {
+  if (!gameData) return;
+  selectedView.set('library');
+  viewOpenedWhenChanged.set('library');
+  currentStorePageOpened.set(undefined);
+  currentStorePageOpenedStorefront.set(undefined);
+  gameFocused.set(appID);
+}
+
+function toggleAddonCollapse(addonId: string) {
+  if (collapsedAddons.has(addonId)) {
+    collapsedAddons.delete(addonId);
+  } else {
+    collapsedAddons.add(addonId);
+  }
+  // Trigger reactivity
+  collapsedAddons = new Set(collapsedAddons);
+}
+
+// Watch for download completion and refresh store data
+let matchedDownload = $state(false);
+$effect(() => {
+  if (
+    activeDownload &&
+    (activeDownload.status === 'seeding' ||
+      activeDownload.status === 'setup-complete') &&
+    !alreadyOwns &&
+    !matchedDownload
+  ) {
+    // Refresh the alreadyOwns status
+    alreadyOwns = window.electronAPI.fs.exists('./library/' + appID + '.json');
+    matchedDownload = true;
+    // Reload store data to reflect the new ownership status
+    loadCustomStoreData();
+
+    if (alreadyOwns) {
+      // Notify user that the game is now available
+      createNotification({
+        id: Math.random().toString(36).substring(7),
+        message: `${gameData?.name || 'Game'} is now ready to play!`,
+        type: 'success',
+      });
     }
   }
-
-  function closeInfoModal() {
-    selectedResult = undefined;
-  }
-
-  async function viewInLibrary() {
-    if (!gameData) return;
-    selectedView.set('library');
-    viewOpenedWhenChanged.set('library');
-    currentStorePageOpened.set(undefined);
-    currentStorePageOpenedStorefront.set(undefined);
-    gameFocused.set(appID);
-  }
-
-  function toggleAddonCollapse(addonId: string) {
-    if (collapsedAddons.has(addonId)) {
-      collapsedAddons.delete(addonId);
-    } else {
-      collapsedAddons.add(addonId);
-    }
-    // Trigger reactivity
-    collapsedAddons = new Set(collapsedAddons);
-  }
-
-  // Watch for download completion and refresh store data
-  let matchedDownload = $state(false);
-  $effect(() => {
-    if (
-      activeDownload &&
-      (activeDownload.status === 'seeding' ||
-        activeDownload.status === 'setup-complete') &&
-      !alreadyOwns &&
-      !matchedDownload
-    ) {
-      // Refresh the alreadyOwns status
-      alreadyOwns = window.electronAPI.fs.exists(
-        './library/' + appID + '.json'
-      );
-      matchedDownload = true;
-      // Reload store data to reflect the new ownership status
-      loadCustomStoreData();
-
-      if (alreadyOwns) {
-        // Notify user that the game is now available
-        createNotification({
-          id: Math.random().toString(36).substring(7),
-          message: `${gameData?.name || 'Game'} is now ready to play!`,
-          type: 'success',
-        });
-      }
-    }
-  });
+});
 </script>
 
 {#if gameData}
@@ -523,10 +503,10 @@
               style="color: var(--color-overlay-text); opacity: 0.9;"
             >
               <span style="opacity: 0.7;">Publisher:</span>
-              {(gameData.publishers ?? []).join(', ')}
+              {(gameData.publishers ?? []).join(", ")}
               <span class="mx-4"></span>
               <span style="opacity: 0.7;">Developer:</span>
-              {(gameData.developers ?? []).join(', ')}
+              {(gameData.developers ?? []).join(", ")}
               <br />
               <span style="opacity: 0.7;">Release Date:</span>
               {gameData.releaseDate}
@@ -565,25 +545,32 @@
           {#if activeDownload && !alreadyOwns}
             <div class="p-6 bg-accent-lighter rounded-lg mb-4">
               <div class="flex items-center justify-between mb-3">
-                <h3 class="font-medium text-accent-dark">Downloading</h3>
+                <h3 class="font-medium text-accent-dark">
+                  {activeDownload.status === 'merging'
+                    ? 'Processing'
+                    : 'Downloading'}
+                </h3>
                 <span class="text-sm text-text-secondary">
-                  {activeDownload.status === 'downloading' ||
-                  activeDownload.status === 'rd-downloading'
-                    ? Math.round(activeDownload.progress * 100) + '%'
-                    : activeDownload.status === 'merging'
-                      ? 'Merging files...'
-                      : activeDownload.status === 'completed' ||
-                          activeDownload.status === 'redistr-downloading'
-                        ? 'Setting up...'
-                        : activeDownload.status === 'paused'
-                          ? 'Paused'
-                          : activeDownload.status === 'requesting'
-                            ? 'Requesting...'
-                            : activeDownload.status === 'setup-complete'
-                              ? 'Setup Complete'
+                  {activeDownload.status === "downloading" ||
+                  activeDownload.status === "rd-downloading"
+                    ? Math.round(activeDownload.progress * 100) + "%"
+                    : activeDownload.status === "merging"
+                      ? processingStatus(
+                          activeDownload.processingPhase,
+                          activeDownload.progress,
+                        )
+                      : activeDownload.status === "completed" ||
+                          activeDownload.status === "redistr-downloading"
+                        ? "Setting up..."
+                        : activeDownload.status === "paused"
+                          ? "Paused"
+                          : activeDownload.status === "requesting"
+                            ? "Requesting..."
+                            : activeDownload.status === "setup-complete"
+                              ? "Setup Complete"
                               : activeDownload.status ===
-                                  'installing-redistributables'
-                                ? 'Installing Dependencies...'
+                                  "installing-redistributables"
+                                ? "Installing Dependencies..."
                                 : activeDownload.status}
                 </span>
               </div>
@@ -592,24 +579,34 @@
               <div class="w-full bg-accent-light rounded-full h-2 mb-3">
                 <div
                   class="bg-accent h-2 rounded-full transition-all duration-300 ease-out"
-                  style="width: {activeDownload.status === 'completed'
+                  class:animate-pulse={activeDownload.status === 'merging' &&
+                    !hasDeterminateProgress(activeDownload.progress)}
+                  style:width="{activeDownload.status === 'completed'
                     ? 100
-                    : activeDownload.progress * 100 + '%'}"
+                    : hasDeterminateProgress(activeDownload.progress)
+                      ? Math.min(Math.max(activeDownload.progress, 0) * 100, 100)
+                      : 100}%"
                 ></div>
               </div>
 
               <!-- Download Stats -->
-              {#if activeDownload.status === 'downloading' || activeDownload.status === 'rd-downloading' || activeDownload.status === 'merging'}
+              {#if activeDownload.status === "downloading" || activeDownload.status === "rd-downloading" || activeDownload.status === "merging"}
                 <div class="flex justify-between text-xs text-accent-dark">
                   <span>
-                    {#if activeDownload.downloadSpeed > 0}
+                    {#if activeDownload.status === 'merging'}
+                      {activeDownload.processingPhase ?? 'Processing files'}
+                    {:else if activeDownload.downloadSpeed > 0}
                       {formatSpeed(activeDownload.downloadSpeed)}
                     {:else}
                       Connecting...
                     {/if}
                   </span>
                   <span>
-                    {#if activeDownload.downloadSize > 0}
+                    {#if activeDownload.status === 'merging' && hasDeterminateProgress(activeDownload.progress)}
+                      {Math.round(activeDownload.progress * 100)}%
+                    {:else if activeDownload.status === 'merging'}
+                      Working...
+                    {:else if activeDownload.downloadSize > 0}
                       {formatSize(activeDownload.downloadSize)}
                     {:else}
                       Size unknown
@@ -714,12 +711,14 @@
 
                 <!-- Actual results grouped by addon -->
                 {#if resultsByAddon.length > 0}
-                  {#each resultsByAddon.filter( (group) => group.results.some( (result) => (alreadyOwns ? result.downloadType === 'task' : result.downloadType !== 'task') ) ) as addonGroup, groupIndex (addonGroup.addonId)}
+                  {#each resultsByAddon
+                    .filter( (group) => group.results.some( (result) => (alreadyOwns ? result.downloadType === "task" : result.downloadType !== "task"), ), )
+                    .sort( (a, b) => a.addonName.localeCompare(b.addonName), ) as addonGroup, groupIndex (addonGroup.addonId)}
                     {@const filteredResults = addonGroup.results.filter(
                       (result) =>
                         alreadyOwns
-                          ? result.downloadType === 'task'
-                          : result.downloadType !== 'task'
+                          ? result.downloadType === "task"
+                          : result.downloadType !== "task",
                     )}
                     {#if filteredResults.length > 0}
                       <div
@@ -748,15 +747,15 @@
                               <span class="text-xs text-text-secondary"
                                 >{filteredResults.length} result{filteredResults.length ===
                                 1
-                                  ? ''
-                                  : 's'}</span
+                                  ? ""
+                                  : "s"}</span
                               >
                             </div>
                           </div>
                           <svg
                             class="w-4 h-4 text-text-secondary transition-transform duration-200"
                             class:rotate-180={!collapsedAddons.has(
-                              addonGroup.addonId
+                              addonGroup.addonId,
                             )}
                             viewBox="0 0 24 24"
                             fill="none"
@@ -793,33 +792,33 @@
                                     class="font-medium text-text-primary text-sm"
                                     >{result.name.slice(0, 25)}{result.name
                                       .length > 25
-                                      ? '...'
-                                      : ''}</span
+                                      ? "..."
+                                      : ""}</span
                                   >
                                   <div
                                     class="flex items-center gap-1 text-xs text-text-muted"
                                   >
-                                    {#if result.downloadType === 'magnet'}
+                                    {#if result.downloadType === "magnet"}
                                       <img
                                         class="w-4 h-4"
                                         src="./magnet-icon.gif"
                                         alt="Magnet"
                                       />
                                       <span>Magnet</span>
-                                    {:else if result.downloadType === 'torrent'}
+                                    {:else if result.downloadType === "torrent"}
                                       <img
                                         class="w-4 h-4"
                                         src="./torrent.png"
                                         alt="Torrent"
                                       />
                                       <span>Torrent</span>
-                                    {:else if result.downloadType === 'direct'}
+                                    {:else if result.downloadType === "direct"}
                                       <span>Direct</span>
-                                    {:else if result.downloadType === 'request'}
+                                    {:else if result.downloadType === "request"}
                                       <span>Request</span>
-                                    {:else if result.downloadType === 'task'}
+                                    {:else if result.downloadType === "task"}
                                       <span>Task</span>
-                                    {:else if result.downloadType === 'empty'}
+                                    {:else if result.downloadType === "empty"}
                                       <span>Empty</span>
                                     {/if}
                                   </div>
@@ -837,10 +836,10 @@
                                       handleDownloadClick(result, event)}
                                   >
                                     {activeDownload && !alreadyOwns
-                                      ? 'Download in Progress'
-                                      : result.downloadType === 'task'
-                                        ? 'Run Task'
-                                        : 'Download'}
+                                      ? "Download in Progress"
+                                      : result.downloadType === "task"
+                                        ? "Run Task"
+                                        : "Download"}
                                   </button>
                                   <button
                                     class="text-sm border-none w-12 bg-accent-light hover:bg-accent-light/80 text-accent-dark font-medium py-3 rounded-lg flex items-center justify-center gap-2 transition-colors duration-200"
@@ -889,8 +888,8 @@
                   <div class="text-center py-8">
                     <p class="text-text-secondary">
                       {alreadyOwns
-                        ? 'No tasks available'
-                        : 'No sources available'}
+                        ? "No tasks available"
+                        : "No sources available"}
                     </p>
                   </div>
                 {/if}
@@ -1009,28 +1008,28 @@
             <div>
               <TextModal text="Download Type" variant="caption" />
               <div class="flex items-center gap-2">
-                {#if selectedResult.downloadType === 'magnet'}
+                {#if selectedResult.downloadType === "magnet"}
                   <img class="w-5 h-5" src="./magnet-icon.gif" alt="Magnet" />
                   <span class="text-sm font-medium text-text-primary"
                     >Magnet Link</span
                   >
-                {:else if selectedResult.downloadType === 'torrent'}
+                {:else if selectedResult.downloadType === "torrent"}
                   <img class="w-5 h-5" src="./torrent.png" alt="Torrent" />
                   <span class="text-sm font-medium text-text-primary"
                     >Torrent File</span
                   >
-                {:else if selectedResult.downloadType === 'direct'}
+                {:else if selectedResult.downloadType === "direct"}
                   <span class="text-sm font-medium text-text-primary"
                     >Direct Download</span
                   >
-                {:else if selectedResult.downloadType === 'request'}
+                {:else if selectedResult.downloadType === "request"}
                   <span class="text-sm font-medium text-text-primary"
                     >Request</span
                   >
-                {:else if selectedResult.downloadType === 'task'}
+                {:else if selectedResult.downloadType === "task"}
                   <span class="text-sm font-medium text-text-primary">Task</span
                   >
-                {:else if selectedResult.downloadType === 'empty'}
+                {:else if selectedResult.downloadType === "empty"}
                   <span class="text-sm font-medium text-text-primary"
                     >Empty</span
                   >

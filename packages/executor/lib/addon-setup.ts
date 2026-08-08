@@ -1,221 +1,260 @@
-import { Addon } from '@/addon';
-import { spawn } from 'child_process';
-import { join } from 'path';
-import { access, writeFile } from 'fs/promises';
-import { createWriteStream, rmSync, unlink } from 'fs';
+import { spawn } from 'node:child_process';
+import { access, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { AddonError, FileSystemError, ValidationError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect, Schema } from 'effect';
+import {
+  Addon,
+  type AddonFileConfiguration,
+  AddonFileConfigurationSchema,
+} from '@/addon';
 import { Git } from '@/git';
 
+const logger = createLogger(LOGGER_PREFIXES.executor);
+
+type SetupError = AddonError | FileSystemError | ValidationError;
+
+/** Effect-based setup script runner for an addon. */
 export class AddonSetup {
-  public git: Git;
-  constructor(private readonly addon: Addon) {
-    this.git = new Git(this.addon);
+  public readonly git: Git;
+
+  constructor(
+    private readonly config: {
+      readonly path: string;
+      readonly name: string;
+      readonly scripts: AddonFileConfiguration['scripts'];
+    }
+  ) {
+    this.git = new Git(config);
   }
 
-  private runScript(script: string) {
-    const startCommand = Addon.intoExecutor(script);
-
-    console.log(`[${this.addon.config.name}] Running script: ${startCommand}`);
-    // get the installation log path
-    const installationLogPath = join(
-      this.addon.config.path,
-      'installation.log'
-    );
-    // create a write stream to the installation log
-    const installationLogStream = createWriteStream(installationLogPath);
-    // write at the beginning the command
-
-    installationLogStream.write(`--------------------------------`);
-    installationLogStream.write(
-      `[${this.addon.config.name}] Running script: ${startCommand}`
-    );
-    installationLogStream.write(`--------------------------------`);
-
-    const { command, args } = Addon.getScriptSpawnCommand(script);
-    const child = spawn(command, args, {
-      cwd: this.addon.config.path,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    child.stdout?.on('data', (data) => {
-      console.log(`[${this.addon.config.name}] ${data.toString()}`);
-      installationLogStream.write(data.toString());
-    });
-    child.stderr?.on('data', (data) => {
-      console.error(`[${this.addon.config.name}] ${data.toString()}`);
-      installationLogStream.write(data.toString());
-    });
-    child.on('error', (error) => {
-      console.error(`[${this.addon.config.name}] ${error}`);
-      installationLogStream.write(error.message);
-    });
-
-    child.on('exit', (code, signal) => {
-      console.log(
-        `[${this.addon.config.name}] Exited with code ${code} and signal ${signal}`
+  public static loadAddonConfig(
+    path: string
+  ): Effect.Effect<AddonFileConfiguration, FileSystemError | ValidationError> {
+    const configPath = join(path, 'addon.json');
+    return Effect.gen(function* () {
+      const contents = yield* Effect.tryPromise({
+        try: () => readFile(configPath, 'utf-8'),
+        catch: (cause) =>
+          new FileSystemError({
+            path: configPath,
+            message: `Unable to read addon configuration: ${String(cause)}`,
+            cause,
+          }),
+      });
+      const json = yield* Effect.try({
+        try: () => JSON.parse(contents) as unknown,
+        catch: (cause) =>
+          new ValidationError({
+            message: `Invalid addon.json: ${String(cause)}`,
+          }),
+      });
+      return yield* Schema.decodeUnknown(AddonFileConfigurationSchema)(
+        json
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ValidationError({
+              message: `Invalid addon configuration: ${String(cause)}`,
+            })
+        )
       );
-      installationLogStream.write(
-        `[${this.addon.config.name}] Exited with code ${code} and signal ${signal}`
-      );
-      installationLogStream.end();
-      if (code !== 0) {
-        throw new Error(
-          `[${this.addon.config.name}] Exited with code ${code} and signal ${signal}`
-        );
-      }
     });
-
-    return child;
   }
 
-  private spawnScriptCapture(
+  /** Runs one setup script and captures its stdout for the installation log. */
+  private runScriptCapture(
     script: string,
     scriptName: string
-  ): Promise<string> {
-    const startCommand = Addon.intoExecutor(script);
-    const name = this.addon.config.name;
+  ): Effect.Effect<string, AddonError | ValidationError> {
+    return Effect.gen(this, function* () {
+      const startCommand = yield* Addon.intoExecutor(script);
+      if (startCommand.trim() === '') {
+        return yield* Effect.fail(
+          new ValidationError({ message: 'Addon command is empty' })
+        );
+      }
 
-    return new Promise((resolve, reject) => {
-      let stdout = '';
-      let stderr = '';
-      console.log(`[${name}@${scriptName}] Running script: ${startCommand}`);
-      const { command, args } = Addon.getScriptSpawnCommand(script);
-      const child = spawn(command, args, {
-        cwd: this.addon.config.path,
-        stdio: ['ignore', 'pipe', 'pipe'],
+      const { command, args } =
+        process.platform === 'win32'
+          ? yield* Addon.getScriptSpawnCommand(script)
+          : { command: '/bin/sh', args: ['-c', startCommand] };
+      const child = yield* Effect.try({
+        try: () =>
+          spawn(command, args, {
+            cwd: this.config.path,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }),
+        catch: (cause) =>
+          new AddonError({
+            addonName: this.config.name,
+            message: `Unable to run ${scriptName}: ${String(cause)}`,
+          }),
       });
+      const name = this.config.name;
+      yield* logger.info(
+        `[${name}@${scriptName}] Running script: ${startCommand}`
+      );
 
-      child.stdout?.on('data', (data: Buffer) => {
-        const t = data.toString();
-        console.log(`[${name}@${scriptName}] ${t}`);
-        stdout += t;
-      });
-      child.stderr?.on('data', (data: Buffer) => {
-        const t = data.toString();
-        console.error(`[${name}@${scriptName}] ${t}`);
-        stderr += t;
-      });
+      return yield* Effect.async<string, AddonError>((resume) => {
+        let stdout = '';
+        let stderr = '';
+        let settled = false;
 
-      child.on('close', (code) => {
-        if (code !== 0) {
-          reject(
-            new Error(`Addon ${name} exited with error: ${code}\n${stderr}`)
+        child.stdout?.on('data', (data: Buffer) => {
+          const text = data.toString();
+          stdout += text;
+          logger.sync.info(`[${name}@${scriptName}] ${text}`);
+        });
+        child.stderr?.on('data', (data: Buffer) => {
+          const text = data.toString();
+          stderr += text;
+          logger.sync.error(`[${name}@${scriptName}] ${text}`);
+        });
+        child.on('error', (cause) => {
+          if (settled) return;
+          settled = true;
+          resume(
+            Effect.fail(
+              new AddonError({
+                addonName: name,
+                message: `Unable to run ${scriptName}: ${String(cause)}`,
+              })
+            )
           );
-          return;
-        }
-        resolve(stdout);
+        });
+        child.on('close', (code, signal) => {
+          if (settled) return;
+          settled = true;
+          if (code !== 0) {
+            resume(
+              Effect.fail(
+                new AddonError({
+                  addonName: name,
+                  message: `${scriptName} exited with code ${code} and signal ${signal}\n${stderr}`,
+                })
+              )
+            );
+          } else {
+            resume(Effect.succeed(stdout));
+          }
+        });
+
+        return Effect.sync(() => {
+          if (!settled) child.kill();
+        });
       });
-      child.on('error', reject);
     });
   }
 
-  /**
-   * Runs optional pre/setup/post scripts and returns combined stdout (for `installation.log`).
-   */
-  public async collectSetupLog(): Promise<string> {
-    if (!this.addon.config.scripts) {
-      const cfg = this.addon.loadAddonConfig(this.addon.config.path);
-      this.addon.config.scripts = cfg.scripts;
-    }
-    const scripts = this.addon.config.scripts;
-    const addonName = this.addon.config.name;
-    let setupLogs = '';
+  /** Runs optional pre/setup/post scripts and returns their combined stdout. */
+  public collectSetupLog(): Effect.Effect<string, SetupError> {
+    return Effect.gen(this, function* () {
+      const scripts = this.config.scripts;
+      const addonName = this.config.name;
+      let setupLogs = '';
 
-    if (scripts.preSetup) {
-      setupLogs += `\nRunning pre-setup script for ${addonName}...\n> ${scripts.preSetup}\n`;
-      setupLogs += await this.spawnScriptCapture(scripts.preSetup, 'pre-setup');
-    }
-    if (scripts.setup) {
-      setupLogs += `\nRunning setup script for ${addonName}...\n> ${scripts.setup}\n`;
-      setupLogs += await this.spawnScriptCapture(scripts.setup, 'setup');
-    }
-    if (scripts.postSetup) {
-      setupLogs += `\nRunning post-setup script for ${addonName}...\n> ${scripts.postSetup}\n`;
-      setupLogs += await this.spawnScriptCapture(
-        scripts.postSetup,
-        'post-setup'
+      if (scripts.preSetup) {
+        setupLogs += `\nRunning pre-setup script for ${addonName}...\n> ${scripts.preSetup}\n`;
+        setupLogs += yield* this.runScriptCapture(
+          scripts.preSetup,
+          'pre-setup'
+        );
+      }
+      if (scripts.setup) {
+        setupLogs += `\nRunning setup script for ${addonName}...\n> ${scripts.setup}\n`;
+        setupLogs += yield* this.runScriptCapture(scripts.setup, 'setup');
+      }
+      if (scripts.postSetup) {
+        setupLogs += `\nRunning post-setup script for ${addonName}...\n> ${scripts.postSetup}\n`;
+        setupLogs += yield* this.runScriptCapture(
+          scripts.postSetup,
+          'post-setup'
+        );
+      }
+      return setupLogs;
+    });
+  }
+
+  public setup(): Effect.Effect<void, SetupError> {
+    if (!this.config.scripts.setup) {
+      return Effect.fail(
+        new AddonError({
+          addonName: this.config.name,
+          message: 'Setup script not found',
+        })
       );
     }
-
-    return setupLogs;
+    return this.runScriptCapture(this.config.scripts.setup, 'setup').pipe(
+      Effect.asVoid
+    );
   }
 
-  public setup(): Promise<void> {
-    if (!this.addon.config.scripts?.setup) {
-      throw new Error('Setup script not found');
+  public preSetup(): Effect.Effect<void, SetupError> {
+    if (!this.config.scripts.preSetup) {
+      return Effect.fail(
+        new AddonError({
+          addonName: this.config.name,
+          message: 'Pre-setup script not found',
+        })
+      );
     }
-    const process = this.runScript(this.addon.config.scripts.setup);
+    return this.runScriptCapture(
+      this.config.scripts.preSetup,
+      'pre-setup'
+    ).pipe(Effect.asVoid);
+  }
 
-    return new Promise((resolve, reject) => {
-      process.on('exit', (code, signal) => {
-        if (code !== 0) {
-          reject(
-            new Error(
-              `[${this.addon.config.name}] Exited with code ${code} and signal ${signal}`
-            )
-          );
-        }
-        resolve();
+  public postSetup(): Effect.Effect<void, SetupError> {
+    if (!this.config.scripts.postSetup) {
+      return Effect.fail(
+        new AddonError({
+          addonName: this.config.name,
+          message: 'Post-setup script not found',
+        })
+      );
+    }
+    return this.runScriptCapture(
+      this.config.scripts.postSetup,
+      'post-setup'
+    ).pipe(Effect.asVoid);
+  }
+
+  public runSetup(): Effect.Effect<void, SetupError> {
+    const logPath = join(this.config.path, 'installation.log');
+    return Effect.gen(this, function* () {
+      yield* Effect.tryPromise({
+        try: () => rm(logPath, { force: true }),
+        catch: (cause) =>
+          new FileSystemError({
+            path: logPath,
+            message: `Unable to remove old installation log: ${String(cause)}`,
+            cause,
+          }),
       });
+      const log = yield* this.collectSetupLog();
+      yield* this.createLogFile(log);
     });
   }
 
-  public preSetup(): Promise<void> {
-    if (!this.addon.config.scripts?.preSetup) {
-      throw new Error('Pre-setup script not found');
-    }
-    const process = this.runScript(this.addon.config.scripts.preSetup);
-    return new Promise((resolve, reject) => {
-      process.on('exit', (code, signal) => {
-        if (code !== 0) {
-          reject(
-            new Error(
-              `[${this.addon.config.name}] Exited with code ${code} and signal ${signal}`
-            )
-          );
-        }
-        resolve();
-      });
+  private createLogFile(content: string): Effect.Effect<void, FileSystemError> {
+    const logPath = join(this.config.path, 'installation.log');
+    return Effect.tryPromise({
+      try: () => writeFile(logPath, content),
+      catch: (cause) =>
+        new FileSystemError({
+          path: logPath,
+          message: `Unable to write installation log: ${String(cause)}`,
+          cause,
+        }),
     });
   }
 
-  public postSetup(): Promise<void> {
-    if (!this.addon.config.scripts?.postSetup) {
-      throw new Error('Post-setup script not found');
-    }
-    const process = this.runScript(this.addon.config.scripts.postSetup);
-    return new Promise((resolve, reject) => {
-      process.on('exit', (code, signal) => {
-        if (code !== 0) {
-          reject(
-            new Error(
-              `[${this.addon.config.name}] Exited with code ${code} and signal ${signal}`
-            )
-          );
-        }
-        resolve();
-      });
-    });
-  }
-
-  public async runSetup(): Promise<void> {
-    // delete the installation log
-    rmSync(join(this.addon.config.path, 'installation.log'));
-    await this.preSetup();
-    await this.setup();
-    await this.postSetup();
-    // add installation log
-    await this.createLogFile(await this.collectSetupLog());
-  }
-
-  private async createLogFile(content: string): Promise<void> {
-    await writeFile(join(this.addon.config.path, 'installation.log'), content);
-  }
-
-  public async isInstalled(): Promise<boolean> {
-    try {
-      await access(join(this.addon.config.path, 'installation.log'));
-      return true;
-    } catch {
-      return false;
-    }
+  public isInstalled(): Effect.Effect<boolean> {
+    const logPath = join(this.config.path, 'installation.log');
+    return Effect.tryPromise(() => access(logPath)).pipe(
+      Effect.match({ onFailure: () => false, onSuccess: () => true })
+    );
   }
 }

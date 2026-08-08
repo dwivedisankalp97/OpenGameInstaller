@@ -1,110 +1,151 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import Modal from '@/frontend/components/modal/Modal.svelte';
-  import CloseModal from '@/frontend/components/modal/CloseModal.svelte';
-  import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
-  import TextModal from '@/frontend/components/modal/TextModal.svelte';
-  import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
-  import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
-  import { createNotification, notificationHistory } from '@/frontend/store';
-  import CheckboxModal from '@/frontend/components/modal/CheckboxModal.svelte';
-  import type { ConfigurationFile } from '@ogi-sdk/connect';
-  import { ConfigurationBuilder } from 'ogi-addon/config';
-  import HeaderModal from '@/frontend/components/modal/HeaderModal.svelte';
+import type { ConfigurationFile } from '@ogi-sdk/connect';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
+import { ConfigurationBuilder } from 'ogi-addon/config';
+import { onMount } from 'svelte';
+import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
+import CheckboxModal from '@/frontend/components/modal/CheckboxModal.svelte';
+import CloseModal from '@/frontend/components/modal/CloseModal.svelte';
+import HeaderModal from '@/frontend/components/modal/HeaderModal.svelte';
+import Modal from '@/frontend/components/modal/Modal.svelte';
+import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
+import TextModal from '@/frontend/components/modal/TextModal.svelte';
+import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { electronRpc } from '@/frontend/lib/electron-rpc';
+import {
+  createNotification,
+  notificationHistory,
+} from '@/frontend/store.svelte';
 
-  let showDebugModal = $state(false);
-  let priorityModals = $state({
-    urgent: false,
-    addonAsk1: false,
-    addonAsk2: false,
-  });
-  let showEventsPerSec = $state(false);
-  let showNotificationSideView = $state(false);
-  let showInsertAppModal = $state(false);
-  // Build test config with real StringOption instances (matches production shape)
-  let isDev = window.electronAPI.isDev();
-  const optionConfig: {
-    config: ConfigurationFile;
-    id: string;
-    name: string;
-    description: string;
-  } = {
-    config: new ConfigurationBuilder()
-      .addStringOption((option) =>
-        option
-          .setName('test-options')
-          .setDisplayName('Test Options')
-          .setDescription('This is a test options modal')
-          .setDefaultValue('')
-      )
-      .addStringOption((option) =>
-        option
-          .setName('test-option-2')
-          .setDisplayName('Test Options')
-          .setDescription('This is a test options modal')
-          .setAllowedValues(['test-option-1', 'test-option-2', 'test-option-3'])
-      )
-      .build(false),
-    id: 'test-options',
-    name: 'Test Options',
-    description: 'This is a test options modal',
-  };
+const logger = createLogger(LOGGER_PREFIXES.frontend);
 
-  let eventsPerSec = $state(0);
-  onMount(() => {
-    document.addEventListener(
-      'dbg:debug-modal-trigger',
-      () => (showDebugModal = true)
-    );
-    document.addEventListener(
-      'dbg:events-proc-toggle',
-      () => (showEventsPerSec = !showEventsPerSec)
-    );
-    document.addEventListener('dbg:options-modal-trigger', () => {
-      document.dispatchEvent(
-        new CustomEvent('input-asked', {
-          detail: optionConfig,
+let showDebugModal = $state(false);
+let priorityModals = $state({
+  urgent: false,
+  addonAsk1: false,
+  addonAsk2: false,
+});
+let showEventsPerSec = $state(false);
+let showNotificationSideView = $state(false);
+let showInsertAppModal = $state(false);
+
+function insertDebugApp(
+  app: Parameters<typeof electronRpc.app.insertApp>[0]
+): Promise<void> {
+  return runFrontendEffect(
+    electronRpc.app.insertApp(app).pipe(
+      Effect.tap((result) =>
+        Effect.sync(() => {
+          const succeeded = result.includes('success');
+          createNotification({
+            id: Math.random().toString(36).substring(2, 9),
+            type: succeeded ? 'success' : 'error',
+            message: `App insertion result: ${result}`,
+          });
+          if (succeeded) showInsertAppModal = false;
         })
-      );
-    });
-    document.addEventListener('dbg:priority-test-trigger', () => {
-      // Queue up two modals with different priorities
-      priorityModals.urgent = true; // High priority modal
-      priorityModals.addonAsk1 = true; // Low priority modal
-      priorityModals.addonAsk2 = true; // Low priority modal
-    });
-    document.addEventListener('dbg:events-proc', (e: Event) => {
-      if (e instanceof CustomEvent && e.detail) {
-        eventsPerSec = e.detail.eventsPerSec;
-      }
-    });
-    document.addEventListener(
-      'dbg:notification-side-view-toggle',
-      () => (showNotificationSideView = !showNotificationSideView)
-    );
-    document.addEventListener('dbg:insert-app-modal-trigger', () => {
-      showInsertAppModal = true;
-    });
+      ),
+      Effect.catchAll((error) =>
+        Effect.sync(() => {
+          logger.sync.error('Error inserting test app:', error);
+          createNotification({
+            id: Math.random().toString(36).substring(2, 9),
+            type: 'error',
+            message: `Failed to insert test app: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        })
+      ),
+      Effect.asVoid
+    )
+  );
+}
 
-    if (import.meta.hot) {
-      import.meta.hot.on('vite:afterUpdate', (payload) => {
-        console.debug('[HMR] afterUpdate', payload);
-        createNotification({
-          id: `hmr-after-${Math.random().toString(36).substring(2, 9)}`,
-          type: 'warning',
-          message: `HMR: Events are now deduplicated for a bunch of components now. Please refresh the page on the banner for proper functionality.`,
-        });
-      });
-      import.meta.hot.on('vite:beforeFullReload', () => {
-        console.debug('[HMR] beforeFullReload');
-        createNotification({
-          id: `hmr-fullreload-${Math.random().toString(36).substring(2, 9)}`,
-          type: 'warning',
-          message: 'HMR: full reload',
-        });
-      });
+// Build test config with real StringOption instances (matches production shape)
+let isDev = window.electronAPI.isDev();
+const optionConfig: {
+  config: ConfigurationFile;
+  id: string;
+  name: string;
+  description: string;
+} = {
+  config: new ConfigurationBuilder()
+    .addStringOption((option) =>
+      option
+        .setName('test-options')
+        .setDisplayName('Test Options')
+        .setDescription('This is a test options modal')
+        .setDefaultValue('')
+    )
+    .addStringOption((option) =>
+      option
+        .setName('test-option-2')
+        .setDisplayName('Test Options')
+        .setDescription('This is a test options modal')
+        .setAllowedValues(['test-option-1', 'test-option-2', 'test-option-3'])
+    )
+    .build(false),
+  id: 'test-options',
+  name: 'Test Options',
+  description: 'This is a test options modal',
+};
+
+let eventsPerSec = $state(0);
+onMount(() => {
+  document.addEventListener(
+    'dbg:debug-modal-trigger',
+    () => (showDebugModal = true)
+  );
+  document.addEventListener(
+    'dbg:events-proc-toggle',
+    () => (showEventsPerSec = !showEventsPerSec)
+  );
+  document.addEventListener('dbg:options-modal-trigger', () => {
+    document.dispatchEvent(
+      new CustomEvent('input-asked', {
+        detail: optionConfig,
+      })
+    );
+  });
+  document.addEventListener('dbg:priority-test-trigger', () => {
+    // Queue up two modals with different priorities
+    priorityModals.urgent = true; // High priority modal
+    priorityModals.addonAsk1 = true; // Low priority modal
+    priorityModals.addonAsk2 = true; // Low priority modal
+  });
+  document.addEventListener('dbg:events-proc', (e: Event) => {
+    if (e instanceof CustomEvent && e.detail) {
+      eventsPerSec = e.detail.eventsPerSec;
     }
   });
+  document.addEventListener(
+    'dbg:notification-side-view-toggle',
+    () => (showNotificationSideView = !showNotificationSideView)
+  );
+  document.addEventListener('dbg:insert-app-modal-trigger', () => {
+    showInsertAppModal = true;
+  });
+
+  if (import.meta.hot) {
+    import.meta.hot.on('vite:afterUpdate', (payload) => {
+      logger.sync.debug('[HMR] afterUpdate', payload);
+      createNotification({
+        id: `hmr-after-${Math.random().toString(36).substring(2, 9)}`,
+        type: 'warning',
+        message: `HMR: Events are now deduplicated for a bunch of components now. Please refresh the page on the banner for proper functionality.`,
+      });
+    });
+    import.meta.hot.on('vite:beforeFullReload', () => {
+      logger.sync.debug('[HMR] beforeFullReload');
+      createNotification({
+        id: `hmr-fullreload-${Math.random().toString(36).substring(2, 9)}`,
+        type: 'warning',
+        message: 'HMR: full reload',
+      });
+    });
+  }
+});
 </script>
 
 {#if showDebugModal}
@@ -149,7 +190,7 @@
       description="This is a checkbox"
       checked={true}
       onchange={(id, checked) => {
-        console.log('checkbox changed', id, checked);
+        logger.sync.info('checkbox changed', id, checked);
       }}
     />
   </Modal>
@@ -178,47 +219,29 @@
       text="Insert Test App with Dependencies"
       variant="primary"
       onclick={async () => {
-        try {
-          const mockAppData = {
-            name: 'Test Game with Dependencies',
-            version: '1.0.0',
-            cwd: '/path/to/game',
-            appID: 12345,
-            launchExecutable: 'game.exe',
-            launchArguments: '--debug',
-            capsuleImage:
-              'https://via.placeholder.com/600x900/428a91/ffffff?text=Test+Game',
-            coverImage:
-              'https://via.placeholder.com/920x430/428a91/ffffff?text=Cover+Image',
-            titleImage:
-              'https://via.placeholder.com/920x430/2d626a/ffffff?text=Title+Image',
-            storefront: 'steam',
-            addonsource: 'test-addon',
-            redistributables: [
-              {
-                name: 'dotnet48',
-                path: 'winetricks',
-              },
-            ],
-          };
-
-          const result = await window.electronAPI.app.insertApp(mockAppData);
-
-          createNotification({
-            id: Math.random().toString(36).substring(2, 9),
-            type: result.includes('success') ? 'success' : 'error',
-            message: `App insertion result: ${result}`,
-          });
-
-          showInsertAppModal = false;
-        } catch (error) {
-          console.error('Error inserting test app:', error);
-          createNotification({
-            id: Math.random().toString(36).substring(2, 9),
-            type: 'error',
-            message: `Failed to insert test app: ${error instanceof Error ? error.message : String(error)}`,
-          });
-        }
+        const mockAppData: Parameters<typeof electronRpc.app.insertApp>[0] = {
+          name: 'Test Game with Dependencies',
+          version: '1.0.0',
+          cwd: '/path/to/game',
+          appID: 12345,
+          launchExecutable: 'game.exe',
+          launchArguments: '--debug',
+          capsuleImage:
+            'https://via.placeholder.com/600x900/428a91/ffffff?text=Test+Game',
+          coverImage:
+            'https://via.placeholder.com/920x430/428a91/ffffff?text=Cover+Image',
+          titleImage:
+            'https://via.placeholder.com/920x430/2d626a/ffffff?text=Title+Image',
+          storefront: 'steam',
+          addonsource: 'test-addon',
+          redistributables: [
+            {
+              name: 'dotnet48',
+              path: 'winetricks',
+            },
+          ],
+        };
+        await insertDebugApp(mockAppData);
       }}
     />
 
@@ -226,39 +249,21 @@
       text="Insert Test App without Dependencies"
       variant="secondary"
       onclick={async () => {
-        try {
-          const mockAppData = {
-            name: 'Test Game (No Dependencies)',
-            version: '1.0.0',
-            cwd: '/path/to/game',
-            appID: 67890,
-            launchExecutable: 'game.exe',
-            launchArguments: '',
-            capsuleImage:
-              'https://via.placeholder.com/600x900/B0DFD5/ffffff?text=Simple+Game',
-            coverImage:
-              'https://via.placeholder.com/920x430/B0DFD5/ffffff?text=Simple+Cover',
-            storefront: 'steam',
-            addonsource: 'test-addon',
-          };
-
-          const result = await window.electronAPI.app.insertApp(mockAppData);
-
-          createNotification({
-            id: Math.random().toString(36).substring(2, 9),
-            type: result.includes('success') ? 'success' : 'error',
-            message: `App insertion result: ${result}`,
-          });
-
-          showInsertAppModal = false;
-        } catch (error) {
-          console.error('Error inserting test app:', error);
-          createNotification({
-            id: Math.random().toString(36).substring(2, 9),
-            type: 'error',
-            message: `Failed to insert test app: ${error instanceof Error ? error.message : String(error)}`,
-          });
-        }
+        const mockAppData: Parameters<typeof electronRpc.app.insertApp>[0] = {
+          name: 'Test Game (No Dependencies)',
+          version: '1.0.0',
+          cwd: '/path/to/game',
+          appID: 67890,
+          launchExecutable: 'game.exe',
+          launchArguments: '',
+          capsuleImage:
+            'https://via.placeholder.com/600x900/B0DFD5/ffffff?text=Simple+Game',
+          coverImage:
+            'https://via.placeholder.com/920x430/B0DFD5/ffffff?text=Simple+Cover',
+          storefront: 'steam',
+          addonsource: 'test-addon',
+        };
+        await insertDebugApp(mockAppData);
       }}
     />
 

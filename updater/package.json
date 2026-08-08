@@ -1,6 +1,6 @@
 {
   "name": "ogi-updater",
-  "version": "2.0.0",
+  "version": "2.1.3",
   "type": "module",
   "description": "OpenGameInstaller Launcher and Updater",
   "main": "dist/main.js",
@@ -29,15 +29,17 @@
     "mac": {}
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "build": "tsc -p tsconfig.json",
+    "test": "bun test",
+    "build": "bun run --cwd ../packages/logger build && tsc -p tsconfig.json",
     "dev": "bun run build && electron .",
     "preelectron-pack": "bun run build",
     "electron-pack": "electron-builder"
   },
   "license": "ISC",
   "dependencies": {
+    "@ogi-sdk/logger": "workspace:*",
     "axios": "^1.13.4",
+    "effect": "^3.22.0",
     "yauzl": "^3.2.0"
   },
   "devDependencies": {

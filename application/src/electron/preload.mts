@@ -1,6 +1,12 @@
-import { AxiosRequestConfig } from 'axios';
+import { randomUUID } from 'node:crypto';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { contextBridge, ipcRenderer } from 'electron';
-import type { LibraryInfo } from '@ogi-sdk/connect';
+import {
+  ELECTRON_RPC_CHANNEL,
+  type ElectronRpcTransport,
+} from '@/lib/electron-rpc.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
 
 // === Debug: Events Processed/sec Counter ===
 let dbg_eventsProcessed = 0;
@@ -21,6 +27,15 @@ const wrap = (fn: (...args: any[]) => any) => {
     }
   };
 };
+const rpcSessionId = randomUUID();
+const electronRpcTransport: ElectronRpcTransport = {
+  invoke: (message) =>
+    ipcRenderer.invoke(ELECTRON_RPC_CHANNEL, {
+      sessionId: rpcSessionId,
+      message,
+    }),
+};
+
 setInterval(() => {
   const now = Date.now();
   const elapsed = (now - dbg_lastReportTime) / 1000;
@@ -32,337 +47,51 @@ setInterval(() => {
   dbg_lastReportTime = now;
 }, 3000);
 
-contextBridge.exposeInMainWorld('electronAPI', {
+const electronApi = {
   fs: {
-    read: wrap((path: string) => {
-      console.log('fs:read called with path:', path);
-      return ipcRenderer.sendSync('fs:read', path);
-    }),
-    write: wrap((path: string, data: string) => {
-      console.log(
-        'fs:write called with path:',
-        path,
-        'data length:',
-        data.length
-      );
-      return ipcRenderer.sendSync('fs:write', { path, data });
-    }),
-    mkdir: wrap((path: string) => {
-      console.log('fs:mkdir called with path:', path);
-      return ipcRenderer.sendSync('fs:mkdir', path);
-    }),
-    exists: wrap((path: string) => {
-      console.log('fs:exists called with path:', path);
-      return ipcRenderer.sendSync('fs:exists', path);
-    }),
-    delete: wrap((path: string) => {
-      console.log('fs:delete called with path:', path);
-      return ipcRenderer.sendSync('fs:delete:sync', path);
-    }),
-    deleteAsync: wrap((path: string) => {
-      console.log('fs:delete called with path:', path);
-      return ipcRenderer.invoke('fs:delete', path);
-    }),
-    deleteFileAsync: wrap((path: string) => {
-      console.log('fs:delete-file called with path:', path);
-      return ipcRenderer.invoke('fs:delete-file', path);
-    }),
-    move: wrap((data: { source: string; destination: string }) => {
-      console.log(
-        'fs:move called with source:',
-        data.source,
-        'destination:',
-        data.destination
-      );
-      return ipcRenderer.invoke('fs:move', data);
-    }),
-    showFileLoc: wrap((path: string) => {
-      console.log('fs:showFileLoc called with path:', path);
-      return ipcRenderer.sendSync('fs:show-file-loc', path);
-    }),
-    unrar: wrap(
-      (data: {
-        outputDir: string;
-        rarFilePath: string;
-        downloadId?: string;
-      }) => {
-        console.log(
-          'fs:unrar called with outputDir:',
-          data.outputDir,
-          'rarFilePath:',
-          data.rarFilePath,
-          'downloadId:',
-          data.downloadId
-        );
-        return ipcRenderer.invoke('fs:extract-rar', data);
-      }
+    read: wrap((path: string) => ipcRenderer.sendSync('fs:read', path)),
+    write: wrap((path: string, data: string) =>
+      ipcRenderer.sendSync('fs:write', { path, data })
     ),
-    unzip: wrap(
-      (data: {
-        zipFilePath: string;
-        outputDir: string;
-        downloadId?: string;
-      }) => {
-        console.log(
-          'fs:unzip called with zipFilePath:',
-          data.zipFilePath,
-          'outputDir:',
-          data.outputDir,
-          'downloadId:',
-          data.downloadId
-        );
-        return ipcRenderer.invoke('fs:extract-zip', data);
-      }
+    mkdir: wrap((path: string) => ipcRenderer.sendSync('fs:mkdir', path)),
+    exists: wrap((path: string) => ipcRenderer.sendSync('fs:exists', path)),
+    delete: wrap((path: string) =>
+      ipcRenderer.sendSync('fs:delete:sync', path)
     ),
-    getFilesInDir: wrap((path: string) => {
-      console.log('fs:getFilesInDir called with path:', path);
-      return ipcRenderer.invoke('fs:get-files-in-dir', path);
-    }),
-    stat: wrap((path: string) => {
-      console.log('fs:stat called with path:', path);
-      return ipcRenderer.sendSync('fs:stat', { path });
-    }),
-    dialog: {
-      showOpenDialog: wrap((options: Electron.OpenDialogOptions) => {
-        console.log('fs:dialog:showOpenDialog called with options:', options);
-        return ipcRenderer.invoke('fs:dialog:show-open-dialog', options);
-      }),
-      showSaveDialog: wrap((options: Electron.SaveDialogOptions) => {
-        console.log('fs:dialog:showSaveDialog called with options:', options);
-        return ipcRenderer.invoke('fs:dialog:show-save-dialog', options);
-      }),
-    },
-  },
-  realdebrid: {
-    setKey: wrap((key: string) =>
-      ipcRenderer.invoke('real-debrid:set-key', key)
+    showFileLoc: wrap((path: string) =>
+      ipcRenderer.sendSync('fs:show-file-loc', path)
     ),
-    getUserInfo: wrap(() => ipcRenderer.invoke('real-debrid:get-user-info')),
-    unrestrictLink: wrap((link: string) =>
-      ipcRenderer.invoke('real-debrid:unrestrict-link', link)
-    ),
-    addMagnet: wrap((url: string, host?: string) =>
-      ipcRenderer.invoke('real-debrid:add-magnet', { url, host })
-    ),
-    getHosts: wrap(() => ipcRenderer.invoke('real-debrid:get-hosts')),
-    updateKey: wrap(() => ipcRenderer.invoke('real-debrid:update-key')),
-    addTorrent: wrap((torrent: string, host?: string) =>
-      ipcRenderer.invoke('real-debrid:add-torrent', { torrent, host })
-    ),
-    selectTorrent: wrap((torrent: string) =>
-      ipcRenderer.invoke('real-debrid:select-torrent', torrent)
-    ),
-    isTorrentReady: wrap((id: string) =>
-      ipcRenderer.invoke('real-debrid:is-torrent-ready', id)
-    ),
-    getTorrentInfo: wrap((id: string) =>
-      ipcRenderer.invoke('real-debrid:get-torrent-info', id)
-    ),
-  },
-  alldebrid: {
-    setKey: wrap((key: string) =>
-      ipcRenderer.invoke('all-debrid:set-key', key)
-    ),
-    getUserInfo: wrap(() => ipcRenderer.invoke('all-debrid:get-user-info')),
-    unrestrictLink: wrap((link: string) =>
-      ipcRenderer.invoke('all-debrid:unrestrict-link', link)
-    ),
-    addMagnet: wrap((url: string, host?: string) =>
-      ipcRenderer.invoke('all-debrid:add-magnet', { url, host })
-    ),
-    getHosts: wrap(() => ipcRenderer.invoke('all-debrid:get-hosts')),
-    updateKey: wrap(() => ipcRenderer.invoke('all-debrid:update-key')),
-    addTorrent: wrap((torrent: string) =>
-      ipcRenderer.invoke('all-debrid:add-torrent', { torrent })
-    ),
-    selectTorrent: wrap(() => ipcRenderer.invoke('all-debrid:select-torrent')),
-    isTorrentReady: wrap((id: string) =>
-      ipcRenderer.invoke('all-debrid:is-torrent-ready', id)
-    ),
-    getTorrentInfo: wrap((id: string) =>
-      ipcRenderer.invoke('all-debrid:get-torrent-info', id)
-    ),
-  },
-  ddl: {
-    download: wrap(
-      (
-        downloads: {
-          link: string;
-          path: string;
-          headers?: Record<string, string>;
-        }[],
-        part?: number
-      ) => ipcRenderer.invoke('ddl:download', downloads, part)
-    ),
-    abortDownload: wrap((downloadID: string) =>
-      ipcRenderer.invoke('ddl:abort', downloadID)
-    ),
-    pauseDownload: wrap((downloadID: string) =>
-      ipcRenderer.invoke('ddl:pause', downloadID)
-    ),
-    resumeDownload: wrap((downloadID: string) =>
-      ipcRenderer.invoke('ddl:resume', downloadID)
-    ),
-  },
-  queue: {
-    cancel: wrap((downloadID: string) =>
-      ipcRenderer.invoke(`queue:${downloadID}:cancel`)
-    ),
-  },
-  torrent: {
-    downloadTorrent: wrap((torrent: string, path: string) =>
-      ipcRenderer.invoke('torrent:download-torrent', { link: torrent, path })
-    ),
-    downloadMagnet: wrap((magnet: string, path: string) =>
-      ipcRenderer.invoke('torrent:download-magnet', { link: magnet, path })
-    ),
-    pauseDownload: wrap((downloadID: string) =>
-      ipcRenderer.invoke(`torrent:pause`, downloadID)
-    ),
-    resumeDownload: wrap((downloadID: string) =>
-      ipcRenderer.invoke(`torrent:resume`, downloadID)
-    ),
-  },
-  oobe: {
-    downloadTools: wrap(() => ipcRenderer.invoke('oobe:download-tools')),
-    setSteamGridDBKey: wrap((key: string) =>
-      ipcRenderer.invoke('oobe:set-steamgriddb-key', key)
-    ),
+    stat: wrap((path: string) => ipcRenderer.sendSync('fs:stat', { path })),
   },
   app: {
-    close: wrap(() => ipcRenderer.invoke('app:close')),
-    hideWindow: wrap(() => ipcRenderer.invoke('app:hide-window')),
-    showWindow: wrap(() => ipcRenderer.invoke('app:show-window')),
-    minimize: wrap(() => ipcRenderer.invoke('app:minimize')),
-    quit: wrap(() => ipcRenderer.invoke('app:quit')),
-    axios: wrap((options: AxiosRequestConfig) =>
-      ipcRenderer.invoke('app:axios', options)
-    ),
     clientReadyForEvents: wrap(() =>
       ipcRenderer.send('client-ready-for-events')
-    ),
-    inputSend: wrap((id: string, data: any) =>
-      ipcRenderer.invoke('app:screen-input', { id, data })
-    ),
-    insertApp: wrap((info: LibraryInfo) =>
-      ipcRenderer.invoke('app:insert-app', info)
-    ),
-    getAllApps: wrap(() => ipcRenderer.invoke('app:get-all-apps')),
-    launchGame: wrap((appid: string) =>
-      ipcRenderer.invoke('app:launch-game', appid)
-    ),
-    removeApp: wrap((appid: number) =>
-      ipcRenderer.invoke('app:remove-app', appid)
-    ),
-    getOS: wrap(() => ipcRenderer.invoke('app:get-os')),
-    isSteamDeck: wrap(() => ipcRenderer.invoke('app:is-steam-deck')),
-    isOnline: wrap(() => ipcRenderer.invoke('app:is-online')),
-    getAddonPath: wrap((addonID: string) =>
-      ipcRenderer.invoke('app:get-addon-path', addonID)
-    ),
-    getAddonIcon: wrap((addonID: string) =>
-      ipcRenderer.invoke('app:get-addon-icon', addonID)
-    ),
-    getLocalImage: wrap((path: string) =>
-      ipcRenderer.invoke('app:get-local-image', path)
-    ),
-    grantRootPassword: wrap((password: string) =>
-      ipcRenderer.invoke('app:root-password-granted', password)
-    ),
-    openSteamKeyboard: wrap(
-      (options: { previousText: string; title: string; maxChars: number }) =>
-        ipcRenderer.invoke('app:open-steam-keyboard', options)
-    ),
-    updateAppVersion: wrap(
-      (
-        appID: number,
-        version: string,
-        cwd: string,
-        launchExecutable: string,
-        launchArguments?: string,
-        addonSource?: string,
-        umu?: LibraryInfo['umu'],
-        launchEnv?: LibraryInfo['launchEnv']
-      ) =>
-        ipcRenderer.invoke('app:update-app-version', {
-          appID,
-          version,
-          cwd,
-          launchExecutable,
-          launchArguments,
-          addonSource,
-          umu,
-          launchEnv,
-        })
-    ),
-    addToSteam: wrap((appID: number, oldSteamAppId?: number) =>
-      ipcRenderer.invoke('app:add-to-steam', appID, oldSteamAppId)
-    ),
-    killSteam: wrap(() => ipcRenderer.invoke('app:kill-steam')),
-    startSteam: wrap(() => ipcRenderer.invoke('app:start-steam')),
-    launchSteamApp: wrap((appID: number) =>
-      ipcRenderer.invoke('app:launch-steam-app', appID)
-    ),
-    checkPrefixExists: wrap((appID: number) =>
-      ipcRenderer.invoke('app:check-prefix-exists', appID)
-    ),
-    installRedistributables: wrap((appID: number, downloadId?: string) =>
-      ipcRenderer.invoke('app:install-redistributables', appID, downloadId)
-    ),
-    getSteamAppId: wrap((appID: number) =>
-      ipcRenderer.invoke('app:get-steam-app-id', appID)
-    ),
-    addToDesktop: wrap(() => ipcRenderer.invoke('app:add-to-desktop')),
-    getLibraryInfo: wrap((appID: number) =>
-      ipcRenderer.invoke('app:get-library-info', appID)
-    ),
-    executeWrapperCommand: wrap((appID: number, wrapperCommand: string) =>
-      ipcRenderer.invoke('app:execute-wrapper-command', appID, wrapperCommand)
-    ),
-    checkUmuInstalled: wrap(() =>
-      ipcRenderer.invoke('app:check-umu-installed')
-    ),
-    installUmu: wrap(() => ipcRenderer.invoke('app:install-umu')),
-    launchWithUmu: wrap((appID: number) =>
-      ipcRenderer.invoke('app:launch-with-umu', appID)
-    ),
-    installRedistributablesUmu: wrap((appID: number) =>
-      ipcRenderer.invoke('app:install-redistributables-umu', appID)
-    ),
-    migrateToUmu: wrap((appID: number, oldSteamAppId?: number) =>
-      ipcRenderer.invoke('app:migrate-to-umu', appID, oldSteamAppId)
     ),
   },
   getVersion: wrap(() => ipcRenderer.sendSync('get-version')),
   getTheme: wrap(() => ipcRenderer.sendSync('get-initial-theme')),
-  updateAddons: wrap(() => ipcRenderer.invoke('update-addons')),
-  installAddons: wrap((addons: string[]) =>
-    ipcRenderer.invoke('install-addons', addons)
-  ),
   isDev: wrap(() => ipcRenderer.sendSync('is-dev')),
-  restartAddonServer: wrap(() => ipcRenderer.invoke('restart-addon-server')),
-  deleteInstalledAddon: wrap((addonID: string) =>
-    ipcRenderer.invoke('addon:delete-installed', addonID)
-  ),
-  cleanAddons: wrap(() => ipcRenderer.invoke('clean-addons')),
-  downloadTorrentInto: wrap((link: string) =>
-    ipcRenderer.invoke('download-torrent-into', link)
-  ),
-  getTorrentHash: wrap((torrent: string | Buffer | Uint8Array) =>
-    ipcRenderer.invoke('torrent:get-hash', torrent)
-  ),
-  powerSave: {
-    setActive: wrap((active: boolean) =>
-      ipcRenderer.invoke('power-save:set-active', active)
-    ),
-  },
-});
+};
+
+export type ElectronApi = typeof electronApi;
+
+contextBridge.exposeInMainWorld('electronAPI', electronApi);
+contextBridge.exposeInMainWorld('electronRpcTransport', electronRpcTransport);
 
 ipcRenderer.on(
   'ddl:download-progress',
   wrap((_, arg) => {
     document.dispatchEvent(
       new CustomEvent('ddl:download-progress', { detail: arg })
+    );
+  })
+);
+
+ipcRenderer.on(
+  'processing:progress',
+  wrap((_, arg) => {
+    document.dispatchEvent(
+      new CustomEvent('processing:progress', { detail: arg })
     );
   })
 );
@@ -579,7 +308,7 @@ ipcRenderer.on(
 ipcRenderer.on(
   'all-addons-started',
   wrap(() => {
-    console.log('ALL ADDONS STARTED');
+    logger.sync.info('ALL ADDONS STARTED');
     document.dispatchEvent(new CustomEvent('all-addons-started'));
   })
 );
@@ -587,7 +316,7 @@ ipcRenderer.on(
 ipcRenderer.on(
   'addon-runtime-ready',
   wrap(() => {
-    console.log('ADDON RUNTIME READY');
+    logger.sync.info('ADDON RUNTIME READY');
     document.dispatchEvent(new CustomEvent('addon-runtime-ready'));
   })
 );

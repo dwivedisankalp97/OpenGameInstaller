@@ -3,7 +3,7 @@
   "module": "./build/main.mjs",
   "type": "module",
   "main": "./build/main.cjs",
-  "version": "4.1.0",
+  "version": "4.2.1",
   "exports": {
     ".": {
       "import": {
@@ -39,21 +39,23 @@
   },
   "dependencies": {
     "@ogi-sdk/connect": "^1.0.2",
-    "fuse.js": "^7.1.0",
-    "zod": "^3.23.8"
+    "@ogi-sdk/errors": "^1.0.0",
+    "@ogi-sdk/logger": "^1.0.0",
+    "effect": "^3.22.0",
+    "fuse.js": "^7.1.0"
   },
   "scripts": {
     "auto-build": "tsc -w",
     "build": "tsdown --config tsdown.config.js && bun run --filter '../../packages/addon-server' generate:event-proxy",
     "typecheck": "tsc --noEmit",
     "release": "bun run build && npm publish",
-    "format": "prettier --write \"src/**/*.{ts,svelte,json}\"",
+    "format": "biome check --write src package.json --files-ignore-unknown=true",
+    "lint": "biome check src package.json --files-ignore-unknown=true",
     "release-beta": "bun run build && npm publish --tag future"
   },
   "devDependencies": {
     "@types/minimatch": "^6.0.0",
     "@types/node": "^20.14.12",
-    "prettier": "^3.6.0",
     "tsdown": "^0.20.0-beta.4",
     "typescript": "^5.0.0"
   }

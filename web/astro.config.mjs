@@ -1,9 +1,8 @@
-import { defineConfig } from 'astro/config';
-
 import tailwind from '@astrojs/tailwind';
-import { generateLlmsBundle } from './scripts/generate-llms.mjs';
-import remarkCallouts from './remark/callouts.mjs';
+import { defineConfig } from 'astro/config';
 import remarkGfm from 'remark-gfm';
+import remarkCallouts from './remark/callouts.mjs';
+import { generateLlmsBundle } from './scripts/generate-llms.mjs';
 
 function llmsBuildIntegration() {
   return {

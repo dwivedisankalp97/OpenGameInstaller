@@ -1,4 +1,4 @@
-import { EventResponseSocket, randomMessageId } from '@ogi-sdk/connect';
+import events from 'node:events';
 import type {
   AddonClientToServerEventArgs,
   AddonClientToServerEventName,
@@ -7,6 +7,7 @@ import type {
   AddonProtocolEventListenerTypes,
   AddonSDKLifecycleEventListenerTypes,
   AddonServerToClientWebsocketMessage,
+  AddonTaskRunEventArgs,
   BasicLibraryInfo,
   CatalogResponse,
   LibraryInfo,
@@ -15,19 +16,27 @@ import type {
   SearchResult,
   SetupResponse,
   StoreData,
-  AddonTaskRunEventArgs,
 } from '@ogi-sdk/connect';
-import events from 'node:events';
-import { ConfigurationBuilder } from './config/ConfigurationBuilder';
-import { Configuration, DefiniteConfig } from './config/Configuration';
-import EventResponse from './EventResponse';
+import { EventResponseSocket, randomMessageId } from '@ogi-sdk/connect';
+import {
+  AddonError,
+  formatError,
+  NetworkError,
+  ValidationError,
+} from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect, Layer, ManagedRuntime, Schema } from 'effect';
 import Fuse, { IFuseOptions } from 'fuse.js';
+import { Configuration, DefiniteConfig } from './config/Configuration';
+import { ConfigurationBuilder } from './config/ConfigurationBuilder';
+import EventResponse from './EventResponse';
 
-export { ConfigurationBuilder, Configuration, EventResponse };
-export { extraction };
+export { Configuration, ConfigurationBuilder, EventResponse, extraction };
+
+const logger = createLogger(LOGGER_PREFIXES.addon);
 const defaultPort = 7654;
+
 import pjson from '../package.json';
-import { z } from 'zod';
 import { extraction } from './extraction';
 export const VERSION = pjson.version;
 
@@ -36,6 +45,11 @@ export type {
   AddonClientToServerEventName,
   AddonClientToServerWebsocketMessage,
   AddonNotificationMessage,
+  AddonProtocolEventListenerTypes,
+  AddonSDKLifecycleEventListenerTypes,
+  AddonServerHostEventListeners,
+  AddonServerHostEventName,
+  AddonServerLifecycleEvent,
   AddonServerToClientEventName,
   AddonServerToClientWebsocketMessage,
   BasicLibraryInfo,
@@ -50,16 +64,11 @@ export type {
   OGIAddonConfiguration,
   OGIAddonSDKEventListener,
   SearchResult,
-  SetupResponse,
+  SetupCommandData,
   SetupEventResponse,
+  SetupResponse,
   StoreData,
   UmuId,
-  SetupCommandData,
-  AddonProtocolEventListenerTypes,
-  AddonSDKLifecycleEventListenerTypes,
-  AddonServerHostEventListeners,
-  AddonServerHostEventName,
-  AddonServerLifecycleEvent,
 } from '@ogi-sdk/connect';
 
 /** @deprecated Use {@link AddonNotificationMessage}. */
@@ -78,7 +87,9 @@ export type EventListenerTypes = AddonSDKLifecycleEventListenerTypes<
   > & {
     authenticate: (config: unknown) => void;
     configure: (config: ConfigurationBuilder) => ConfigurationBuilder;
-    catalog: (event: Omit<EventResponse<CatalogResponse>, 'askForInput'>) => void;
+    catalog: (
+      event: Omit<EventResponse<CatalogResponse>, 'askForInput'>
+    ) => void;
   };
 
 /**
@@ -102,7 +113,7 @@ export default class OGIAddon {
   public addonInfo: OGIAddonConfiguration;
   public config: Configuration = new Configuration({});
   private eventsAvailable: OGIAddonSDKEventListener[] = [];
-  private registeredConnectEvent: boolean = false;
+  private readonly runtime = ManagedRuntime.make(Layer.empty);
   private taskHandlers: Map<
     string,
     (
@@ -113,12 +124,45 @@ export default class OGIAddon {
         name: string;
         libraryInfo: LibraryInfo;
       }
-    ) => Promise<void> | void
+    ) => Effect.Effect<void, unknown> | Promise<void> | void
   > = new Map();
 
   constructor(addonInfo: OGIAddonConfiguration) {
     this.addonInfo = addonInfo;
-    this.addonWSListener = new OGIAddonWSListener(this, this.eventEmitter);
+    // The constructor remains the synchronous compatibility boundary for addons.
+    this.addonWSListener = this.runtime.runSync(
+      logger.observe(
+        OGIAddonWSListener.make(this, this.eventEmitter, (effect) =>
+          this.runBackground(effect)
+        )
+      )
+    );
+    this.runBackground(this.addonWSListener.run());
+  }
+
+  private runBackground(effect: Effect.Effect<void, unknown>): void {
+    this.runtime.runFork(
+      logger.observe(
+        effect.pipe(
+          Effect.catchAll((error) => logger.error(formatError(error)))
+        )
+      )
+    );
+  }
+
+  private runPromise<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
+    return this.runtime.runPromise(logger.observe(effect));
+  }
+
+  public closeEffect(): Effect.Effect<void, NetworkError> {
+    return this.addonWSListener.close();
+  }
+
+  /** Promise compatibility adapter that also releases the managed runtime. */
+  public close(): Promise<void> {
+    return this.runPromise(this.closeEffect()).finally(() =>
+      this.runtime.dispose()
+    );
   }
 
   /**
@@ -132,31 +176,41 @@ export default class OGIAddon {
   ) {
     this.eventEmitter.on(event, listener);
     this.eventsAvailable.push(event);
-    // wait for the addon to be connected
-    if (!this.registeredConnectEvent) {
-      this.addonWSListener.eventEmitter.once('connect', () => {
-        this.addonWSListener.send('flag', {
-          flag: 'events-available',
-          value: this.eventsAvailable,
-        });
-      });
-      this.registeredConnectEvent = true;
+    if (this.addonWSListener.isConnected()) {
+      this.runBackground(this.sendEventsAvailable());
     }
   }
 
   public emit<T extends OGIAddonSDKEventListener>(
     event: T,
     ...args: Parameters<EventListenerTypes[T]>
-  ) {
-    this.eventEmitter.emit(event, ...args);
+  ): boolean {
+    return this.eventEmitter.emit(event, ...args);
   }
 
-  /**
-   * Notify the client using a notification. Provide the type of notification, the message, and an ID.
-   * @param notification {Notification}
-   */
-  public notify(notification: AddonNotificationMessage) {
-    this.addonWSListener.send('notification', notification);
+  public sendEventsAvailable(): Effect.Effect<
+    void,
+    NetworkError | ValidationError
+  > {
+    return this.addonWSListener
+      .send('flag', {
+        flag: 'events-available',
+        value: this.eventsAvailable,
+      })
+      .pipe(Effect.asVoid);
+  }
+
+  public notifyEffect(
+    notification: AddonNotificationMessage
+  ): Effect.Effect<void, NetworkError | ValidationError> {
+    return this.addonWSListener
+      .send('notification', notification)
+      .pipe(Effect.asVoid);
+  }
+
+  /** Compatibility adapter for the existing fire-and-forget API. */
+  public notify(notification: AddonNotificationMessage): void {
+    this.runBackground(this.notifyEffect(notification));
   }
 
   /**
@@ -165,49 +219,78 @@ export default class OGIAddon {
    * @param storefront {string}
    * @returns {Promise<StoreData>}
    */
-  public async getAppDetails(appID: number, storefront: string) {
-    return await this.addonWSListener.requestResponse<StoreData | undefined>(
+  public getAppDetailsEffect(
+    appID: number,
+    storefront: string
+  ): Effect.Effect<StoreData | undefined, NetworkError | ValidationError> {
+    return this.addonWSListener.requestResponse<StoreData | undefined>(
       'get-app-details',
-      {
-        appID,
-        storefront,
-      }
+      { appID, storefront }
     );
   }
 
-  public async searchGame(query: string, storefront: string) {
-    return await this.addonWSListener.requestResponse<BasicLibraryInfo[]>(
+  /** Promise compatibility adapter. */
+  public getAppDetails(
+    appID: number,
+    storefront: string
+  ): Promise<StoreData | undefined> {
+    return this.runPromise(this.getAppDetailsEffect(appID, storefront));
+  }
+
+  public searchGameEffect(
+    query: string,
+    storefront: string
+  ): Effect.Effect<BasicLibraryInfo[], NetworkError | ValidationError> {
+    return this.addonWSListener.requestResponse<BasicLibraryInfo[]>(
       'search-app-name',
-      {
-        query,
-        storefront,
-      }
+      { query, storefront }
     );
+  }
+
+  /** Promise compatibility adapter. */
+  public searchGame(
+    query: string,
+    storefront: string
+  ): Promise<BasicLibraryInfo[]> {
+    return this.runPromise(this.searchGameEffect(query, storefront));
   }
 
   /**
    * Notify the OGI Addon Server that you are performing a background task. This can be used to help users understand what is happening in the background.
    * @returns {Promise<Task>} A Task instance for managing the background task.
    */
-  public async task(): Promise<Task> {
-    const id = Math.random().toString(36).substring(7);
-    const progress = 0;
-    const logs: string[] = [];
-    const task = new Task(this.addonWSListener, id, progress, logs);
-    this.addonWSListener.send('task-update', {
-      id,
-      progress,
-      logs,
-      finished: false,
-      failed: undefined,
+  public taskEffect(): Effect.Effect<Task, NetworkError | ValidationError> {
+    return Effect.gen(this, function* () {
+      const id = yield* randomMessageId();
+      const progress = 0;
+      const logs: string[] = [];
+      const task = new Task(
+        this.addonWSListener,
+        id,
+        progress,
+        logs,
+        (effect) => this.runBackground(effect)
+      );
+      yield* this.addonWSListener.send('task-update', {
+        id,
+        progress,
+        logs,
+        finished: false,
+        failed: undefined,
+      });
+      return task;
     });
-    return task;
+  }
+
+  /** Promise compatibility adapter. */
+  public task(): Promise<Task> {
+    return this.runPromise(this.taskEffect());
   }
 
   /**
    * Register a task handler for a specific task name. The task name should match the taskName field in SearchResult or ActionOption.
    * @param taskName {string} The name of the task (should match taskName in SearchResult or ActionOption.setTaskName()).
-   * @param handler {(task: Task, data: { manifest: Record<string, unknown>; downloadPath: string; name: string; libraryInfo: LibraryInfo }) => Promise<void> | void} The handler function.
+   * @param handler {(task: Task, data: { manifest: Record<string, unknown>; downloadPath: string; name: string; libraryInfo: LibraryInfo }) => Effect.Effect<void, unknown> | Promise<void> | void} The handler function.
    * @example
    * ```typescript
    * addon.onTask('clearCache', async (task) => {
@@ -229,7 +312,7 @@ export default class OGIAddon {
         name: string;
         libraryInfo: LibraryInfo;
       }
-    ) => Promise<void> | void
+    ) => Effect.Effect<void, unknown> | Promise<void> | void
   ): void {
     this.taskHandlers.set(taskName, handler);
   }
@@ -257,7 +340,7 @@ export default class OGIAddon {
           name: string;
           libraryInfo?: LibraryInfo;
         }
-      ) => Promise<void> | void)
+      ) => Effect.Effect<void, unknown> | Promise<void> | void)
     | undefined {
     return this.taskHandlers.get(taskName);
   }
@@ -268,8 +351,8 @@ export default class OGIAddon {
    * @param outputPath {string}
    * @returns {Promise<void>}
    */
-  public async extractFile(path: string, outputPath: string) {
-    return await extraction(path, outputPath);
+  public extractFile(path: string, outputPath: string) {
+    return extraction(path, outputPath);
   }
 }
 
@@ -278,6 +361,8 @@ export default class OGIAddon {
  * and addon-initiated background tasks (via addon.task()).
  * Provides chainable methods for logging, progress updates, and completion.
  */
+type EffectScheduler = (effect: Effect.Effect<void, unknown>) => void;
+
 export class Task {
   // EventResponse-based mode (for onTask handlers)
   private event: EventResponse<void> | undefined;
@@ -289,6 +374,7 @@ export class Task {
   private logs: string[] = [];
   private finished: boolean = false;
   private failed: string | undefined = undefined;
+  private readonly schedule?: EffectScheduler;
 
   /**
    * Construct a Task from an EventResponse (for onTask handlers).
@@ -307,15 +393,18 @@ export class Task {
     ws: OGIAddonWSListener,
     id: string,
     progress: number,
-    logs: string[]
+    logs: string[],
+    schedule: EffectScheduler
   );
 
   constructor(
     eventOrWs: EventResponse<void> | OGIAddonWSListener,
     id?: string,
     progress?: number,
-    logs?: string[]
+    logs?: string[],
+    schedule?: EffectScheduler
   ) {
+    this.schedule = schedule;
     if (eventOrWs instanceof EventResponse) {
       // EventResponse-based mode
       this.event = eventOrWs;
@@ -333,12 +422,20 @@ export class Task {
    * Log a message to the task. Returns this for chaining.
    * @param message {string} The message to log.
    */
+  logEffect(
+    message: string
+  ): Effect.Effect<void, NetworkError | ValidationError> {
+    return Effect.sync(() => {
+      if (this.event) this.event.log(message);
+      else this.logs.push(message);
+    }).pipe(Effect.zipRight(this.update()));
+  }
+
   log(message: string): this {
-    if (this.event) {
-      this.event.log(message);
-    } else {
+    if (this.event) this.event.log(message);
+    else {
       this.logs.push(message);
-      this.update();
+      this.schedule?.(this.update());
     }
     return this;
   }
@@ -347,12 +444,20 @@ export class Task {
    * Set the progress of the task (0-100). Returns this for chaining.
    * @param progress {number} The progress value (0-100).
    */
+  setProgressEffect(
+    progress: number
+  ): Effect.Effect<void, NetworkError | ValidationError> {
+    return Effect.sync(() => {
+      if (this.event) this.event.progress = progress;
+      else this.progress = progress;
+    }).pipe(Effect.zipRight(this.update()));
+  }
+
   setProgress(progress: number): this {
-    if (this.event) {
-      this.event.progress = progress;
-    } else {
+    if (this.event) this.event.progress = progress;
+    else {
       this.progress = progress;
-      this.update();
+      this.schedule?.(this.update());
     }
     return this;
   }
@@ -360,12 +465,18 @@ export class Task {
   /**
    * Complete the task successfully.
    */
+  completeEffect(): Effect.Effect<void, NetworkError | ValidationError> {
+    return Effect.sync(() => {
+      if (this.event) this.event.complete();
+      else this.finished = true;
+    }).pipe(Effect.zipRight(this.update()));
+  }
+
   complete(): void {
-    if (this.event) {
-      this.event.complete();
-    } else {
+    if (this.event) this.event.complete();
+    else {
       this.finished = true;
-      this.update();
+      this.schedule?.(this.update());
     }
   }
 
@@ -373,12 +484,20 @@ export class Task {
    * Fail the task with an error message.
    * @param message {string} The error message.
    */
+  failEffect(
+    message: string
+  ): Effect.Effect<void, NetworkError | ValidationError> {
+    return Effect.sync(() => {
+      if (this.event) this.event.fail(message);
+      else this.failed = message;
+    }).pipe(Effect.zipRight(this.update()));
+  }
+
   fail(message: string): void {
-    if (this.event) {
-      this.event.fail(message);
-    } else {
+    if (this.event) this.event.fail(message);
+    else {
       this.failed = message;
-      this.update();
+      this.schedule?.(this.update());
     }
   }
 
@@ -392,33 +511,48 @@ export class Task {
    * @returns {Promise<U>} The user's input with types matching the configuration options.
    * @throws {Error} If called on a WebSocket-based task.
    */
-  async askForInput<U extends Record<string, string | number | boolean>>(
+  askForInputEffect<U extends Record<string, string | number | boolean>>(
+    name: string,
+    description: string,
+    screen: ConfigurationBuilder<U>
+  ): Effect.Effect<U, AddonError> {
+    if (!this.event) {
+      return Effect.fail(
+        new AddonError({
+          message:
+            'askForInput() is only available for EventResponse-based tasks (onTask handlers)',
+        })
+      );
+    }
+    return this.event.askForInputEffect(name, description, screen);
+  }
+
+  /** Promise compatibility adapter. */
+  askForInput<U extends Record<string, string | number | boolean>>(
     name: string,
     description: string,
     screen: ConfigurationBuilder<U>
   ): Promise<U> {
-    if (!this.event) {
-      throw new Error(
-        'askForInput() is only available for EventResponse-based tasks (onTask handlers)'
-      );
-    }
-    return this.event.askForInput(name, description, screen);
+    return Effect.runPromise(
+      logger.observe(this.askForInputEffect(name, description, screen))
+    );
   }
 
   /**
    * Update the task state (for WebSocket-based tasks only).
    * Called automatically when using log(), setProgress(), complete(), or fail().
    */
-  private update(): void {
-    if (this.ws && this.id !== undefined) {
-      this.ws.send('task-update', {
+  private update(): Effect.Effect<void, NetworkError | ValidationError> {
+    if (!this.ws || this.id === undefined) return Effect.void;
+    return this.ws
+      .send('task-update', {
         id: this.id,
         progress: this.progress,
         logs: this.logs,
         finished: this.finished,
         failed: this.failed,
-      });
-    }
+      })
+      .pipe(Effect.asVoid);
   }
 }
 /**
@@ -457,177 +591,219 @@ export class SearchTool<T> {
 /**
  * Library Info is the metadata for a library entry after setting up a game.
  */
-export const ZodLibraryInfo: z.ZodType<LibraryInfo> = z.object({
-  name: z.string(),
-  version: z.string(),
-  cwd: z.string(),
-  appID: z.number(),
-  launchExecutable: z.string(),
-  launchArguments: z.string().optional(),
-  launchEnv: z.record(z.string(), z.string()).optional(),
-  capsuleImage: z.string(),
-  storefront: z.string(),
-  addonsource: z.string(),
-  coverImage: z.string(),
-  titleImage: z.string().optional(),
-  /**
-   * UMU Proton integration configuration (Linux only)
-   */
-  umu: z
-    .object({
-      umuId: z
-        .string()
-        .regex(
-          /^(steam|umu):\S+$/,
-          'Must be in format steam:{number} or umu:{string | number}'
-        ),
-      dllOverrides: z.array(z.string()).optional(),
-      protonVersion: z.string().optional(),
-      store: z.string().optional(),
-      winePrefixPath: z.string().optional(),
-      steamShortcutId: z.number().optional(),
+export const LibraryInfoSchema: Schema.Schema<LibraryInfo> = Schema.Struct({
+  name: Schema.String,
+  version: Schema.String,
+  cwd: Schema.String,
+  appID: Schema.Number,
+  launchExecutable: Schema.String,
+  launchArguments: Schema.optional(Schema.String),
+  launchEnv: Schema.optional(
+    Schema.Record({ key: Schema.String, value: Schema.String })
+  ),
+  capsuleImage: Schema.String,
+  storefront: Schema.String,
+  addonsource: Schema.String,
+  coverImage: Schema.String,
+  titleImage: Schema.optional(Schema.String),
+  umu: Schema.optional(
+    Schema.Struct({
+      umuId: Schema.String.pipe(Schema.pattern(/^(steam|umu):\S+$/)),
+      dllOverrides: Schema.optional(
+        Schema.mutable(Schema.Array(Schema.String))
+      ),
+      protonVersion: Schema.optional(Schema.String),
+      store: Schema.optional(Schema.String),
+      winePrefixPath: Schema.optional(Schema.String),
+      steamShortcutId: Schema.optional(Schema.Number),
+      steamShortcutReaddId: Schema.optional(Schema.Number),
+      steamShortcutLegacyExecutable: Schema.optional(Schema.String),
+      steamShortcutLegacyName: Schema.optional(Schema.String),
     })
-    .optional(),
-  /**
-   * Redistributables to install (for backward compatibility)
-   */
-  redistributables: z
-    .array(
-      z.object({
-        name: z.string(),
-        path: z.string(),
-      })
+  ),
+  redistributables: Schema.optional(
+    Schema.mutable(
+      Schema.Array(
+        Schema.Struct({
+          name: Schema.String,
+          path: Schema.String,
+        })
+      )
     )
-    .optional(),
+  ),
 });
+
+/** @deprecated Use LibraryInfoSchema. */
+export const ZodLibraryInfo = LibraryInfoSchema;
 
 export type { AddonTaskRunEventArgs as TaskRunMessageArgs } from '@ogi-sdk/connect';
 
 class OGIAddonWSListener {
-  private socket: InstanceType<typeof globalThis.WebSocket>;
-  private transport: EventResponseSocket<
-    AddonServerToClientWebsocketMessage,
-    AddonClientToServerWebsocketMessage
-  >;
-  public eventEmitter: events.EventEmitter;
-  public addon: OGIAddon;
+  public readonly eventEmitter: events.EventEmitter;
+  public readonly addon: OGIAddon;
+  private configConnected = false;
 
-  constructor(ogiAddon: OGIAddon, eventEmitter: events.EventEmitter) {
-    const secret = process.argv
-      .find((arg) => arg.startsWith('--addonSecret='))
-      ?.split('=')[1];
-    if (!secret) {
-      throw new Error(
-        'No secret provided. This usually happens because the addon was not started by the OGI Addon Server.'
-      );
-    }
-
-    // get the port from the arguments
-    let port = process.argv
-      .find((arg) => arg.startsWith('--addonPort='))
-      ?.split('=')[1];
-    if (!port) {
-      port = defaultPort.toString();
-    }
-
-    this.addon = ogiAddon;
+  private constructor(
+    addon: OGIAddon,
+    eventEmitter: events.EventEmitter,
+    private readonly socket: InstanceType<typeof globalThis.WebSocket>,
+    private readonly transport: EventResponseSocket<
+      AddonServerToClientWebsocketMessage,
+      AddonClientToServerWebsocketMessage
+    >,
+    private readonly secret: string,
+    private readonly schedule: EffectScheduler
+  ) {
+    this.addon = addon;
     this.eventEmitter = eventEmitter;
-    const WebSocketConstructor = globalThis.WebSocket;
-    if (!WebSocketConstructor) {
-      throw new Error('WebSocket is not available in this runtime');
-    }
-    this.socket = new WebSocketConstructor('ws://localhost:' + port);
-    this.transport = new EventResponseSocket(this.socket);
-    this.socket.addEventListener('open', () => {
-      console.log('Connected to OGI Addon Server');
-      console.log('OGI Addon Server Version:', VERSION);
-
-      // Authenticate with OGI Addon Server
-      this.send('authenticate' as AddonClientToServerEventName, {
-        ...this.addon.addonInfo,
-        secret,
-        ogiVersion: VERSION,
-      });
-
-      // send a configuration request
-      let configBuilder = new ConfigurationBuilder();
-      this.eventEmitter.emit('configure', configBuilder);
-      this.send('configure', configBuilder.build(false));
-      this.addon.config = new Configuration(configBuilder.build(true));
-
-      // wait for the config-update to be received then send connect
-      const unsubscribeConfigListener = this.transport.on(
-        'config-update',
-        () => {
-          console.log('Config update received');
-          unsubscribeConfigListener();
-          this.eventEmitter.emit(
-            'connect',
-            new EventResponse<void>((screen, name, description) => {
-              return this.userInputAsked(screen, name, description);
-            })
-          );
-        }
-      );
-    });
-
-    this.socket.addEventListener('error', (event) => {
-      this.transport.rejectPendingResponses('Websocket error');
-      const message =
-        event instanceof ErrorEvent
-          ? event.message
-          : event.type;
-      if (message.includes('Failed to connect')) {
-        throw new Error(
-          'OGI Addon Server is not running/is unreachable. Please start the server and try again.'
-        );
-      }
-      console.error('An error occurred:', event);
-    });
-
-    this.socket.addEventListener('close', (event) => {
-      this.transport.rejectPendingResponses('Websocket closed');
-      if (event.code === 1008) {
-        console.error('Authentication failed:', event.reason);
-        return;
-      }
-      this.eventEmitter.emit('disconnect', event.reason);
-      console.log('Disconnected from OGI Addon Server');
-      console.error(event.reason);
-      this.eventEmitter.emit('exit');
-      this.socket.close();
-    });
-
-    this.registerMessageReceiver();
   }
 
-  private async userInputAsked<
-    U extends Record<string, string | number | boolean>,
-  >(
+  public static make(
+    addon: OGIAddon,
+    eventEmitter: events.EventEmitter,
+    schedule: EffectScheduler
+  ): Effect.Effect<OGIAddonWSListener, AddonError | NetworkError> {
+    return Effect.gen(function* () {
+      const secret = process.argv
+        .find((arg) => arg.startsWith('--addonSecret='))
+        ?.split('=')[1];
+      if (!secret) {
+        return yield* Effect.fail(
+          new AddonError({
+            message:
+              'No secret provided. The addon must be started by the OGI Addon Server.',
+            addonName: addon.addonInfo.name,
+          })
+        );
+      }
+      const port =
+        process.argv
+          .find((arg) => arg.startsWith('--addonPort='))
+          ?.split('=')[1] ?? String(defaultPort);
+      const WebSocketConstructor = globalThis.WebSocket;
+      if (!WebSocketConstructor) {
+        return yield* Effect.fail(
+          new NetworkError({
+            message: 'WebSocket is not available in this runtime',
+          })
+        );
+      }
+      const socket = yield* Effect.try({
+        try: () => new WebSocketConstructor(`ws://localhost:${port}`),
+        catch: (cause) =>
+          new NetworkError({
+            message: `Unable to create addon websocket: ${formatError(cause)}`,
+          }),
+      });
+      const transport = yield* EventResponseSocket.make<
+        AddonServerToClientWebsocketMessage,
+        AddonClientToServerWebsocketMessage
+      >(socket);
+      const listener = new OGIAddonWSListener(
+        addon,
+        eventEmitter,
+        socket,
+        transport,
+        secret,
+        schedule
+      );
+      yield* listener.registerMessageReceiver();
+      return listener;
+    });
+  }
+
+  /** Runs websocket callbacks inside the addon's managed runtime and scope. */
+  public run(): Effect.Effect<void> {
+    const onOpen = (): void => this.schedule(this.onOpen());
+    const onError = (event: Event): void => {
+      const message =
+        typeof ErrorEvent !== 'undefined' && event instanceof ErrorEvent
+          ? event.message
+          : event.type;
+      this.schedule(
+        this.transport
+          .rejectPendingResponses('Websocket error')
+          .pipe(
+            Effect.zipRight(
+              message.includes('Failed to connect')
+                ? logger.error(
+                    'OGI Addon Server is not running or is unreachable.'
+                  )
+                : logger.error('An addon websocket error occurred:', event)
+            )
+          )
+      );
+    };
+    const onClose = (event: CloseEvent): void => {
+      this.schedule(
+        this.transport.rejectPendingResponses('Websocket closed').pipe(
+          Effect.zipRight(
+            event.code === 1008
+              ? logger.error('Authentication failed:', event.reason)
+              : Effect.sync(() => {
+                  this.eventEmitter.emit('disconnect', event.reason);
+                  this.eventEmitter.emit('exit');
+                })
+          )
+        )
+      );
+    };
+
+    return Effect.scoped(
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          this.socket.addEventListener('open', onOpen);
+          this.socket.addEventListener('error', onError);
+          this.socket.addEventListener('close', onClose);
+        }),
+        () =>
+          Effect.sync(() => {
+            this.socket.removeEventListener('open', onOpen);
+            this.socket.removeEventListener('error', onError);
+            this.socket.removeEventListener('close', onClose);
+          })
+      ).pipe(Effect.zipRight(Effect.never))
+    );
+  }
+
+  public isConnected(): boolean {
+    return this.configConnected;
+  }
+
+  private onOpen(): Effect.Effect<void, NetworkError | ValidationError> {
+    return Effect.gen(this, function* () {
+      yield* logger.info('Connected to OGI Addon Server');
+      yield* logger.info('OGI Addon Server Version:', VERSION);
+      yield* this.send('authenticate', {
+        ...this.addon.addonInfo,
+        secret: this.secret,
+        ogiVersion: VERSION,
+      });
+      const configBuilder = new ConfigurationBuilder();
+      this.eventEmitter.emit('configure', configBuilder);
+      yield* this.send('configure', configBuilder.build(false));
+      this.addon.config = new Configuration(configBuilder.build(true));
+    });
+  }
+
+  private userInputAsked<U extends Record<string, string | number | boolean>>(
     configBuilt: ConfigurationBuilder<U>,
     name: string,
     description: string
-  ): Promise<U> {
-    const config = configBuilt.build(false);
-    const response = await this.transport.send(
-      {
-        event: 'input-asked',
-        args: {
-          config,
-          name,
-          description,
-        },
-      } as AddonClientToServerWebsocketMessage,
-      { expectResponse: true }
-    );
-    return response.args as U;
+  ): Effect.Effect<U, NetworkError | ValidationError> {
+    return this.transport
+      .send(
+        {
+          event: 'input-asked',
+          args: { config: configBuilt.build(false), name, description },
+        } as AddonClientToServerWebsocketMessage,
+        { expectResponse: true }
+      )
+      .pipe(Effect.map((response) => response.args as U));
   }
 
-  /**
-   * Registers the message receiver for the socket. This is used to receive messages from the server and handle them.
-   */
-  private registerMessageReceiver() {
-    const events: AddonServerToClientWebsocketMessage['event'][] = [
+  private registerMessageReceiver(): Effect.Effect<void> {
+    const protocolEvents: AddonServerToClientWebsocketMessage['event'][] = [
       'config-update',
       'search',
       'setup',
@@ -639,329 +815,374 @@ class OGIAddonWSListener {
       'task-run',
       'launch-app',
     ];
+    return Effect.forEach(
+      protocolEvents,
+      (event) =>
+        this.transport
+          .on(event, (message) => this.handleMessage(message))
+          .pipe(Effect.asVoid),
+      { discard: true }
+    );
+  }
 
-    for (const event of events) {
-      this.transport.on(event, async (message) => {
-        switch (message.event) {
-          case 'config-update':
-            const result = this.addon.config.updateConfig(
-              message.args as DefiniteConfig
-            );
-            if (!result[0]) {
-              this.respondToMessage(
-                message.id!!,
-                {
-                  success: false,
-                  error: result[1],
-                },
-                undefined
-              );
-            } else {
-              this.respondToMessage(message.id!!, { success: true }, undefined);
-            }
-            break;
-          case 'search':
-            await this.handleEventWithResponse<SearchResult[]>(
-              message,
-              (event) => this.eventEmitter.emit('search', message.args, event)
-            );
-            break;
-          case 'setup': {
-            let setupEvent = new EventResponse<SetupResponse>(
-              (screen, name, description) =>
-                this.userInputAsked(screen, name, description)
-            );
-            this.eventEmitter.emit('setup', message.args, setupEvent);
-            const deferID =
-              message.id as AddonClientToServerEventArgs['defer-update']['deferID'];
-            const interval = setInterval(() => {
-              if (setupEvent.resolved) {
-                clearInterval(interval);
-                return;
-              }
-              this.send('defer-update', {
-                logs: setupEvent.logs,
-                deferID,
-                progress: setupEvent.progress,
-                failed: setupEvent.failed,
-              } as AddonClientToServerEventArgs['defer-update']);
-            }, 100);
-            const setupResult = await this.waitForEventToRespond(setupEvent);
-            clearInterval(interval);
-            this.respondToMessage(message.id!!, setupResult.data, setupEvent);
-            break;
+  private handleMessage(
+    message: AddonServerToClientWebsocketMessage
+  ): Effect.Effect<void> {
+    return Effect.gen(this, function* () {
+      const id = message.id;
+      if (!id) {
+        return yield* Effect.fail(
+          new ValidationError({
+            message: `Message ${message.event} is missing an ID`,
+          })
+        );
+      }
+      switch (message.event) {
+        case 'config-update': {
+          const result = yield* Effect.try({
+            try: () =>
+              this.addon.config.updateConfig(message.args as DefiniteConfig),
+            catch: (cause) =>
+              new ValidationError({
+                message: `Invalid addon configuration: ${formatError(cause)}`,
+              }),
+          });
+          yield* this.respondToMessage(
+            id,
+            result[0] ? { success: true } : { success: false, error: result[1] }
+          );
+          if (!this.configConnected) {
+            this.configConnected = true;
+            const connectEvent = this.makeEventResponse<void>();
+            this.eventEmitter.emit('connect', connectEvent);
+            this.schedule(this.runDeferredEffect(connectEvent));
+            yield* this.addon.sendEventsAvailable();
           }
-          case 'library-search':
-            await this.handleEventWithResponse<BasicLibraryInfo[]>(
-              message,
-              (event) =>
-                this.eventEmitter.emit('library-search', message.args, event)
-            );
-            break;
-          case 'game-details':
-            await this.handleEventWithResponse<StoreData | undefined>(
-              message,
-              (event) =>
-                this.eventEmitter.emit('game-details', message.args, event),
-              {
-                requireListener: 'game-details',
-                noListenerError: 'No event listener for game-details',
-              }
-            );
-            break;
-          case 'check-for-updates':
-            await this.handleEventWithResponse<
-              { available: true; version: string } | { available: false }
-            >(message, (event) =>
-              this.eventEmitter.emit('check-for-updates', message.args, event)
-            );
-            break;
-          case 'request-dl':
-            let requestDLEvent = new EventResponse<SearchResult>(
-              (screen, name, description) =>
-                this.userInputAsked(screen, name, description)
-            );
-            if (this.eventEmitter.listenerCount('request-dl') === 0) {
-              this.respondToMessage(
-                message.id!!,
-                {
-                  error: 'No event listener for request-dl',
-                },
-                requestDLEvent
-              );
-              break;
-            }
-            const { appID, info } = message.args as {
-              appID: number;
-              info: SearchResult;
-            };
-            this.eventEmitter.emit(
-              'request-dl',
-              appID,
-              info,
-              requestDLEvent as EventResponse<SearchResult>
-            );
-            const requestDLResult =
-              await this.waitForEventToRespond(requestDLEvent);
-            if (requestDLEvent.failed) {
-              this.respondToMessage(message.id!!, undefined, requestDLEvent);
-              break;
-            }
-            if (
-              requestDLEvent.data === undefined ||
-              requestDLEvent.data?.downloadType === 'request'
-            ) {
-              throw new Error(
-                'Request DL event did not return a valid result. Please ensure that the event does not resolve with another `request` download type.'
-              );
-            }
-            this.respondToMessage(
-              message.id!!,
-              requestDLResult.data,
-              requestDLEvent
-            );
-            break;
-          case 'catalog':
-            await this.handleEventWithResponseNoInput<CatalogResponse>(
-              message,
-              (event) => this.eventEmitter.emit('catalog', event)
-            );
-            break;
-          case 'task-run': {
-            let taskRunEvent = new EventResponse<void>(
-              (screen, name, description) =>
-                this.userInputAsked(screen, name, description)
-            );
-            const args = message.args as AddonTaskRunEventArgs;
-
-            // Check for taskName: first from args directly (from SearchResult), then from manifest.__taskName (for ActionOption)
-            const taskName =
-              args.taskName && typeof args.taskName === 'string'
-                ? args.taskName
-                : args.manifest && typeof args.manifest === 'object'
-                  ? args.manifest.__taskName
-                  : undefined;
-
-            if (
-              taskName &&
-              typeof taskName === 'string' &&
-              this.addon.hasTaskHandler(taskName)
-            ) {
-              // Use the registered task handler
-              const handler = this.addon.getTaskHandler(taskName)!;
-              const task = new Task(taskRunEvent);
-              const interval = setInterval(() => {
-                if (taskRunEvent.resolved) {
-                  clearInterval(interval);
-                  return;
-                }
-                this.send('defer-update', {
-                  logs: taskRunEvent.logs,
-                  deferID: args.deferID ?? '',
-                  progress: taskRunEvent.progress,
-                  failed: taskRunEvent.failed,
-                } as AddonClientToServerEventArgs['defer-update']);
-              }, 100);
-              try {
-                const result = handler(task, {
-                  manifest: args.manifest || {},
-                  downloadPath: args.downloadPath || '',
-                  name: args.name || '',
-                  libraryInfo: args.libraryInfo,
-                });
-                // If handler returns a promise, wait for it
-                if (result instanceof Promise) {
-                  await result;
-                }
-              } catch (error) {
-                taskRunEvent.fail(
-                  error instanceof Error ? error.message : String(error)
-                );
-              } finally {
-                clearInterval(interval);
-              }
-            } else {
-              // No handler found - fail the task
-              taskRunEvent.fail(
-                taskName
-                  ? `No task handler registered for task name: ${taskName}`
-                  : 'No task name provided'
-              );
-            }
-
-            const taskRunResult =
-              await this.waitForEventToRespond(taskRunEvent);
-            this.respondToMessage(
-              message.id!!,
-              taskRunResult.data,
-              taskRunEvent
-            );
-            break;
-          }
-          case 'launch-app':
-            await this.handleEventWithResponse<void>(message, (event) =>
-              this.eventEmitter.emit('launch-app', message.args, event)
-            );
-            break;
+          return;
         }
-      });
-    }
+        case 'search':
+          return yield* this.handleEventWithResponse<SearchResult[]>(
+            message,
+            (event) => this.eventEmitter.emit('search', message.args, event)
+          );
+        case 'setup':
+          return yield* this.handleSetup(message);
+        case 'library-search':
+          return yield* this.handleEventWithResponse<BasicLibraryInfo[]>(
+            message,
+            (event) =>
+              this.eventEmitter.emit('library-search', message.args, event)
+          );
+        case 'game-details':
+          return yield* this.handleEventWithResponse<StoreData | undefined>(
+            message,
+            (event) =>
+              this.eventEmitter.emit('game-details', message.args, event),
+            {
+              requireListener: 'game-details',
+              noListenerError: 'No event listener for game-details',
+            }
+          );
+        case 'check-for-updates':
+          return yield* this.handleEventWithResponse<
+            { available: true; version: string } | { available: false }
+          >(message, (event) =>
+            this.eventEmitter.emit('check-for-updates', message.args, event)
+          );
+        case 'request-dl':
+          return yield* this.handleRequestDownload(message);
+        case 'catalog':
+          return yield* this.handleEventWithResponseNoInput<CatalogResponse>(
+            message,
+            (event) => this.eventEmitter.emit('catalog', event)
+          );
+        case 'task-run':
+          return yield* this.handleTaskRun(message);
+        case 'launch-app':
+          return yield* this.handleEventWithResponse<void>(message, (event) =>
+            this.eventEmitter.emit('launch-app', message.args, event)
+          );
+      }
+    }).pipe(
+      Effect.catchAll((error) =>
+        message.id
+          ? this.respondToMessage(
+              message.id,
+              undefined,
+              undefined,
+              formatError(error)
+            ).pipe(Effect.ignore)
+          : logger.error(formatError(error))
+      )
+    );
+  }
+
+  private makeEventResponse<T>(): EventResponse<T> {
+    return new EventResponse<T>((screen, name, description) =>
+      this.userInputAsked(screen, name, description).pipe(
+        Effect.mapError(
+          (error) => new AddonError({ message: formatError(error) })
+        )
+      )
+    );
+  }
+
+  private runDeferredEffect(
+    event: EventResponse<unknown>
+  ): Effect.Effect<void> {
+    return Effect.gen(function* () {
+      while (!event.resolved) {
+        const deferred = yield* event.awaitDeferredEffect();
+        if (!deferred) return;
+        yield* deferred.pipe(
+          Effect.catchAll((error) =>
+            Effect.sync(() => event.fail(formatError(error)))
+          )
+        );
+      }
+    });
+  }
+
+  private reportDeferred(
+    event: EventResponse<unknown>,
+    deferID: string
+  ): Effect.Effect<void> {
+    return Effect.gen(this, function* () {
+      while (!event.resolved) {
+        yield* this.send('defer-update', {
+          logs: event.logs,
+          deferID,
+          progress: event.progress,
+          failed: event.failed,
+        }).pipe(Effect.ignore);
+        yield* Effect.sleep('100 millis');
+      }
+    });
+  }
+
+  private handleSetup(
+    message: AddonServerToClientWebsocketMessage
+  ): Effect.Effect<void, AddonError | NetworkError | ValidationError> {
+    return Effect.scoped(
+      Effect.gen(this, function* () {
+        const event = this.makeEventResponse<SetupResponse>();
+        this.eventEmitter.emit('setup', message.args, event);
+        yield* Effect.forkScoped(this.runDeferredEffect(event));
+        yield* Effect.forkScoped(this.reportDeferred(event, message.id!));
+        const result = yield* this.waitForEventToRespond(event);
+        yield* this.respondToMessage(message.id!, result.data, event);
+      })
+    );
+  }
+
+  private handleRequestDownload(
+    message: AddonServerToClientWebsocketMessage
+  ): Effect.Effect<void, AddonError | NetworkError | ValidationError> {
+    return Effect.scoped(
+      Effect.gen(this, function* () {
+        const event = this.makeEventResponse<SearchResult>();
+        if (this.eventEmitter.listenerCount('request-dl') === 0) {
+          yield* this.respondToMessage(
+            message.id!,
+            { error: 'No event listener for request-dl' },
+            event
+          );
+          return;
+        }
+        const { appID, info } = message.args as {
+          appID: number;
+          info: SearchResult;
+        };
+        this.eventEmitter.emit('request-dl', appID, info, event);
+        yield* Effect.forkScoped(this.runDeferredEffect(event));
+        const result = yield* this.waitForEventToRespond(event);
+        if (event.failed) {
+          yield* this.respondToMessage(message.id!, undefined, event);
+        } else if (
+          event.data === undefined ||
+          event.data.downloadType === 'request'
+        ) {
+          yield* Effect.fail(
+            new AddonError({
+              message: 'Request DL event returned an invalid request result',
+            })
+          );
+        } else {
+          yield* this.respondToMessage(message.id!, result.data, event);
+        }
+      })
+    );
+  }
+
+  private handleTaskRun(
+    message: AddonServerToClientWebsocketMessage
+  ): Effect.Effect<void, AddonError | NetworkError | ValidationError> {
+    return Effect.scoped(
+      Effect.gen(this, function* () {
+        const event = this.makeEventResponse<void>();
+        const args = message.args as AddonTaskRunEventArgs;
+        const taskName =
+          typeof args.taskName === 'string'
+            ? args.taskName
+            : args.manifest && typeof args.manifest === 'object'
+              ? args.manifest.__taskName
+              : undefined;
+        if (
+          typeof taskName !== 'string' ||
+          !this.addon.hasTaskHandler(taskName)
+        ) {
+          event.fail(
+            taskName
+              ? `No task handler registered for task name: ${taskName}`
+              : 'No task name provided'
+          );
+        } else {
+          const task = new Task(event);
+          yield* Effect.forkScoped(
+            this.reportDeferred(event, args.deferID ?? '')
+          );
+          const handler = this.addon.getTaskHandler(taskName)!;
+          yield* Effect.try({
+            try: () =>
+              handler(task, {
+                manifest: args.manifest || {},
+                downloadPath: args.downloadPath || '',
+                name: args.name || '',
+                libraryInfo: args.libraryInfo,
+              }),
+            catch: (cause) => new AddonError({ message: formatError(cause) }),
+          }).pipe(
+            Effect.flatMap((result) =>
+              Effect.isEffect(result)
+                ? result.pipe(
+                    Effect.mapError(
+                      (error) => new AddonError({ message: formatError(error) })
+                    )
+                  )
+                : Effect.tryPromise({
+                    try: () => Promise.resolve(result),
+                    catch: (cause) =>
+                      new AddonError({ message: formatError(cause) }),
+                  })
+            ),
+            Effect.catchAll((error) =>
+              Effect.sync(() => event.fail(error.message))
+            )
+          );
+        }
+        const result = yield* this.waitForEventToRespond(event);
+        yield* this.respondToMessage(message.id!, result.data, event);
+      })
+    );
   }
 
   private waitForEventToRespond<T>(
     event: EventResponse<T>
-  ): Promise<EventResponse<T>> {
-    // check the handlers to see if there even is any
-    return new Promise((resolve, reject) => {
-      const dataGet = setInterval(() => {
-        if (event.resolved) {
-          resolve(event);
-          clearTimeout(timeout);
+  ): Effect.Effect<EventResponse<T>, AddonError> {
+    return Effect.gen(function* () {
+      const deadline = Date.now() + 5_000;
+      while (!event.resolved) {
+        if (!event.deffered && Date.now() >= deadline) {
+          return yield* Effect.fail(
+            new AddonError({ message: 'Event did not respond in time' })
+          );
         }
-      }, 5);
-
-      const timeout = setTimeout(() => {
-        if (event.deffered) {
-          clearInterval(dataGet);
-          const interval = setInterval(() => {
-            if (event.resolved) {
-              clearInterval(interval);
-              resolve(event);
-            }
-          }, 100);
-        } else {
-          reject('Event did not respond in time');
-        }
-      }, 5000);
+        yield* Effect.sleep(event.deffered ? '100 millis' : '5 millis');
+      }
+      return event;
     });
   }
 
-  /**
-   * Common flow for events that use EventResponse with userInputAsked: create event, emit via callback, wait, respond.
-   * If options.requireListener is set and that event has no listeners, responds with options.noListenerError and returns.
-   */
-  private async handleEventWithResponse<T>(
+  private handleEventWithResponse<T>(
     message: AddonServerToClientWebsocketMessage,
     emit: (event: EventResponse<T>) => void,
     options?: { requireListener: string; noListenerError: string }
-  ): Promise<void> {
-    const event = new EventResponse<T>((screen, name, description) =>
-      this.userInputAsked(screen, name, description)
+  ): Effect.Effect<void, AddonError | NetworkError | ValidationError> {
+    return Effect.scoped(
+      Effect.gen(this, function* () {
+        const event = this.makeEventResponse<T>();
+        if (
+          options &&
+          this.eventEmitter.listenerCount(options.requireListener) === 0
+        ) {
+          yield* this.respondToMessage(
+            message.id!,
+            { error: options.noListenerError },
+            event
+          );
+          return;
+        }
+        emit(event);
+        yield* Effect.forkScoped(this.runDeferredEffect(event));
+        const result = yield* this.waitForEventToRespond(event);
+        yield* this.respondToMessage(message.id!, result.data, event);
+      })
     );
-    if (
-      options &&
-      this.eventEmitter.listenerCount(options.requireListener) === 0
-    ) {
-      this.respondToMessage(
-        message.id!!,
-        { error: options.noListenerError },
-        event
-      );
-      return;
-    }
-    emit(event);
-    const result = await this.waitForEventToRespond(event);
-    this.respondToMessage(message.id!!, result.data, event);
   }
 
-  /**
-   * Same as handleEventWithResponse but for events that don't need userInputAsked (e.g. catalog).
-   */
-  private async handleEventWithResponseNoInput<T>(
+  private handleEventWithResponseNoInput<T>(
     message: AddonServerToClientWebsocketMessage,
     emit: (event: EventResponse<T>) => void
-  ): Promise<void> {
-    const event = new EventResponse<T>();
-    emit(event);
-    const result = await this.waitForEventToRespond(event);
-    this.respondToMessage(message.id!!, result.data, event);
+  ): Effect.Effect<void, AddonError | NetworkError | ValidationError> {
+    return Effect.scoped(
+      Effect.gen(this, function* () {
+        const event = new EventResponse<T>();
+        emit(event);
+        yield* Effect.forkScoped(this.runDeferredEffect(event));
+        const result = yield* this.waitForEventToRespond(event);
+        yield* this.respondToMessage(message.id!, result.data, event);
+      })
+    );
   }
 
   public respondToMessage(
     messageID: string,
-    response: any,
-    originalEvent: EventResponse<any> | undefined
-  ) {
-    void this.transport.send(
-      {
-        event: 'response',
-        id: messageID,
-        args: response,
-        statusError: originalEvent ? originalEvent.failed : undefined,
-      } as AddonClientToServerWebsocketMessage,
-      { expectResponse: false }
-    );
-    console.log('dispatched response to ' + messageID);
+    response: unknown,
+    originalEvent?: EventResponse<unknown>,
+    statusError?: string
+  ): Effect.Effect<void, NetworkError | ValidationError> {
+    return this.transport
+      .send(
+        {
+          event: 'response',
+          id: messageID,
+          args: response,
+          statusError: statusError ?? originalEvent?.failed,
+        } as AddonClientToServerWebsocketMessage,
+        { expectResponse: false }
+      )
+      .pipe(
+        Effect.tap(() => logger.info(`dispatched response to ${messageID}`)),
+        Effect.asVoid
+      );
   }
 
-  public async requestResponse<T>(
+  public requestResponse<T>(
     event: AddonClientToServerEventName,
     args: AddonClientToServerEventArgs[AddonClientToServerEventName]
-  ): Promise<T> {
-    const response = await this.transport.send(
-      { event, args } as AddonClientToServerWebsocketMessage,
-      { expectResponse: true }
-    );
-    return response.args as T;
+  ): Effect.Effect<T, NetworkError | ValidationError> {
+    return this.transport
+      .send({ event, args } as AddonClientToServerWebsocketMessage, {
+        expectResponse: true,
+      })
+      .pipe(Effect.map((response) => response.args as T));
   }
 
   public send(
     event: AddonClientToServerEventName,
     args: AddonClientToServerEventArgs[AddonClientToServerEventName]
-  ): string {
-    const id = randomMessageId();
-    void this.transport.send(
-      {
-        event,
-        args,
-        id,
-      } as AddonClientToServerWebsocketMessage,
-      { expectResponse: false }
-    );
-    return id;
+  ): Effect.Effect<string, NetworkError | ValidationError> {
+    return Effect.gen(this, function* () {
+      const id = yield* randomMessageId();
+      yield* this.transport.send(
+        { event, args, id } as AddonClientToServerWebsocketMessage,
+        { expectResponse: false }
+      );
+      return id;
+    });
   }
 
-  public close() {
-    this.socket.close();
+  public close(): Effect.Effect<void, NetworkError> {
+    return this.transport.shutdown('Addon connection closed');
   }
 }

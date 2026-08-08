@@ -1,203 +1,99 @@
-import express, { type Request } from 'express';
-const port = 7654;
-import http from 'http';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { AddonServer } from '@ogi-sdk/addon-server';
-import { z } from 'zod';
-import { join } from 'path';
-import { existsSync, readFileSync } from 'fs';
-const app = express();
+import { ConfigError, formatError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect, Schema } from 'effect';
 import { __dirname } from '@/electron/manager/manager.paths.js';
-const server = http.createServer(app);
+import { runElectronSync } from '@/electron/runtime.js';
 
-export const launchForwardPayloadSchema = z.object({
-  gameId: z.number().int().nonnegative(),
-  noLaunch: z.boolean().default(false),
-  runPre: z.boolean().default(false),
-  runPost: z.boolean().default(false),
-  wrapperCommand: z.string().nullable().optional(),
-  originalArgv: z.array(z.string()).optional(),
-  launchEnv: z.record(z.string(), z.string()).optional(),
+const logger = createLogger(LOGGER_PREFIXES.electron);
+
+export const port = 7654;
+const DeveloperConfigSchema = Schema.Struct({
+  disableSecretCheck: Schema.optional(Schema.Boolean),
 });
+const developerPath = join(__dirname, 'config/option/developer.json');
 
-export type LaunchForwardPayload = z.infer<typeof launchForwardPayloadSchema>;
-
-type FocusRequestHandler = () => boolean | Promise<boolean>;
-type LaunchRequestHandler = (
-  payload: LaunchForwardPayload
-) =>
-  | { success: boolean; error?: string }
-  | Promise<{ success: boolean; error?: string }>;
-
-let focusRequestHandler: FocusRequestHandler | null = null;
-let launchRequestHandler: LaunchRequestHandler | null = null;
-export function registerInstanceBridgeHandlers(handlers: {
-  onFocus?: FocusRequestHandler;
-  onLaunch?: LaunchRequestHandler;
-}) {
-  focusRequestHandler = handlers.onFocus ?? null;
-  launchRequestHandler = handlers.onLaunch ?? null;
-}
-
-function isLoopbackAddress(address: string | undefined): boolean {
-  if (!address) return false;
-  const normalized = address.startsWith('::ffff:')
-    ? address.slice('::ffff:'.length)
-    : address;
-  return normalized === '127.0.0.1' || normalized === '::1';
-}
-
-function isLocalOnlyRequest(request: Request): boolean {
-  return isLoopbackAddress(request.socket.remoteAddress ?? undefined);
-}
-
-app.use(express.json());
-
-app.use('/internal', (req, res, next) => {
-  if (!isLocalOnlyRequest(req)) {
-    res.status(403).json({ success: false, error: 'Local access only' });
-    return;
-  }
-  next();
-});
-
-app.get('/internal/ping', (_, res) => {
-  res.json({
-    ok: true,
-    service: 'OpenGameInstaller',
-    port,
-  });
-});
-
-app.post('/internal/focus', async (_, res) => {
-  if (!focusRequestHandler) {
-    res
-      .status(503)
-      .json({ success: false, error: 'Focus handler unavailable' });
-    return;
-  }
-
-  try {
-    const focused = await focusRequestHandler();
-    if (!focused) {
-      res
-        .status(409)
-        .json({ success: false, error: 'No active window to focus' });
-      return;
-    }
-    res.json({ success: true });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
+const readSecurityConfig = (): Effect.Effect<boolean, ConfigError> => {
+  if (!existsSync(developerPath)) return Effect.succeed(true);
+  return Effect.gen(function* () {
+    const json = yield* Effect.try({
+      try: () => JSON.parse(readFileSync(developerPath, 'utf-8')) as unknown,
+      catch: (cause) =>
+        new ConfigError({
+          message: formatError(cause),
+          key: 'disableSecretCheck',
+        }),
     });
-  }
-});
-
-app.post('/internal/launch', async (req, res) => {
-  if (!launchRequestHandler) {
-    res
-      .status(503)
-      .json({ success: false, error: 'Launch handler unavailable' });
-    return;
-  }
-
-  const parsedPayload = launchForwardPayloadSchema.safeParse(req.body);
-  if (!parsedPayload.success) {
-    res.status(400).json({
-      success: false,
-      error: 'Invalid launch payload',
-    });
-    return;
-  }
-
-  try {
-    const result = await launchRequestHandler(parsedPayload.data);
-    if (!result.success) {
-      res.status(409).json(result);
-      return;
-    }
-    res.status(202).json({ success: true });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-});
-
-let isSecurityCheckEnabled = true;
-if (existsSync(join(__dirname, 'config/option/developer.json'))) {
-  const developerConfig = JSON.parse(
-    readFileSync(join(__dirname, 'config/option/developer.json'), 'utf-8')
-  );
-  isSecurityCheckEnabled = developerConfig.disableSecretCheck !== true;
-  if (!isSecurityCheckEnabled) {
-    for (let i = 0; i < 10; i++) {
-      console.warn(
-        'WARNING Security check is disabled. THIS IS A MAJOR SECURITY RISK. PLEASE ENABLE DURING NORMAL USE.'
-      );
-    }
-  }
-}
-
-const addonServer = new AddonServer({
-  port,
-  securityCheck: isSecurityCheckEnabled,
-});
-
-addonServer.extend(server);
-
-addonServer.on('disconnect', (reason) => {
-  addonServer.emit('notification', {
-    type: 'error',
-    message: reason,
-    id: 'addon-disconnect-' + Math.random().toString(36).substring(7),
+    const config = yield* Schema.decodeUnknown(DeveloperConfigSchema)(
+      json
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ConfigError({ message: String(cause), key: 'disableSecretCheck' })
+      )
+    );
+    return config.disableSecretCheck !== true;
   });
-});
-
-let addonServerStarting: Promise<void> | null = null;
-
-function startAddonServer() {
-  if (server.listening) {
-    return Promise.resolve();
-  }
-  if (addonServerStarting) {
-    return addonServerStarting;
-  }
-
-  addonServerStarting = new Promise<void>((resolve, reject) => {
-    const onListening = () => {
-      cleanup();
-      addonServerStarting = null;
-      resolve();
-    };
-    const onError = (error: Error) => {
-      cleanup();
-      addonServerStarting = null;
-      reject(error);
-    };
-    const cleanup = () => {
-      server.removeListener('listening', onListening);
-      server.removeListener('error', onError);
-    };
-
-    server.once('listening', onListening);
-    server.once('error', onError);
-
-    try {
-      void addonServer.start();
-    } catch (error) {
-      onError(error as Error);
-    }
-  });
-
-  return addonServerStarting;
-}
-
-export {
-  port,
-  server,
-  addonServer,
-  isSecurityCheckEnabled,
-  startAddonServer,
 };
+
+export const isSecurityCheckEnabled = runElectronSync(
+  readSecurityConfig().pipe(Effect.catchAll(() => Effect.succeed(true)))
+);
+if (!isSecurityCheckEnabled) {
+  for (let index = 0; index < 10; index += 1) {
+    logger.sync.warn(
+      'WARNING Security check is disabled. THIS IS A MAJOR SECURITY RISK.'
+    );
+  }
+}
+
+const createAddonServer = (): AddonServer => {
+  const server = new AddonServer({
+    port,
+    securityCheck: isSecurityCheckEnabled,
+  });
+  server.on('disconnect', (reason) => {
+    server.emit('notification', {
+      type: 'error',
+      message: reason,
+      id: `addon-disconnect-${Math.random().toString(36).slice(2)}`,
+    });
+  });
+  return server;
+};
+
+export let addonServer = createAddonServer();
+export let isAddonServerListening = false;
+let starting: Effect.Effect<void, unknown> | undefined;
+
+export const startAddonServer = (): Effect.Effect<void, unknown> => {
+  if (isAddonServerListening) return Effect.void;
+  if (starting) return starting;
+  addonServer = createAddonServer();
+  starting = addonServer.start().pipe(
+    Effect.tap(() =>
+      Effect.sync(() => {
+        isAddonServerListening = true;
+      })
+    ),
+    Effect.ensuring(
+      Effect.sync(() => {
+        starting = undefined;
+      })
+    )
+  );
+  return starting;
+};
+
+export const stopAddonServer = (): Effect.Effect<void, unknown> =>
+  isAddonServerListening
+    ? addonServer.stop().pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            isAddonServerListening = false;
+          })
+        )
+      )
+    : Effect.void;

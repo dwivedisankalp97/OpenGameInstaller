@@ -1,14 +1,21 @@
-import { BrowserWindow } from 'electron';
-import { pathToFileURL } from 'url';
-import type { UpdaterCallbacks } from '@/electron/updater.js';
-import { createDefaultSystemUpdateManager } from '@/electron/system-updater.js';
-import {
-  restoreBackup,
-  removeCachedAppUpdates,
-  reinstallAddonDependencies,
-} from '@/electron/startup.js';
+import { formatError, UpdateError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
+import { app, BrowserWindow } from 'electron';
+import { join } from 'path';
 import { execute as executeMigrations } from '@/electron/migrations.js';
-import { getAppResourcePath } from '@/electron/manager/manager.paths.js';
+import {
+  reinstallAddonDependencies,
+  removeCachedAppUpdates,
+  restoreBackup,
+} from '@/electron/startup.js';
+import {
+  createDefaultSystemUpdateManager,
+  requiresSystemUpdateShutdown,
+} from '@/electron/system-updater.js';
+import type { UpdaterCallbacks } from '@/electron/updater.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
 
 let splashWindow: BrowserWindow | null = null;
 
@@ -95,6 +102,11 @@ export function closeSplashWindow() {
   }
 }
 
+export type StartupTasksResult = {
+  /** When true, an installer update is shutting the app down; do not load the main UI. */
+  shutdownPending: boolean;
+};
+
 /**
  * Runs all pre-launch startup tasks with splash screen feedback.
  * This includes restoring backups, running migrations, checking for updates, etc.
@@ -105,79 +117,112 @@ export function closeSplashWindow() {
  *
  * @param mainWindow - Optional. When provided, use this window for splash UI instead of creating a separate splash window.
  */
-export async function runStartupTasks(
+export function runStartupTasks(
   mainWindow?: BrowserWindow | null
-): Promise<void> {
-  try {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      splashTargetWindow = mainWindow;
-    } else {
-      // Legacy: separate splash window (e.g. if run without main window)
-      splashWindow = createSplashWindow();
-    }
+): Effect.Effect<StartupTasksResult, UpdateError> {
+  let shutdownPending = false;
 
-    // Restore backup if it exists
-    updateSplashStatus('Restoring backup...');
-    const backupResult = await restoreBackup((file, current, total) => {
-      updateSplashStatus('Restoring backup', `${file} (${current}/${total})`);
-      updateSplashProgress(current, total, '');
-    });
+  return Effect.scoped(
+    Effect.gen(function* () {
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            splashTargetWindow = mainWindow;
+          } else {
+            // Legacy: separate splash window (e.g. if run without main window)
+            splashWindow = createSplashWindow();
+          }
+        }),
+        () =>
+          Effect.sync(() => {
+            if (!shutdownPending) {
+              splashTargetWindow = null;
+              // Ensure splash window is closed if it was created
+              closeSplashWindow();
+            }
+          })
+      );
 
-    // Run any migrations if necessary
-    updateSplashStatus('Running migrations...');
-    // not async because it relies on the app being open
-    executeMigrations();
+      // Restore backup if it exists
+      updateSplashStatus('Restoring backup...');
+      const backupResult = yield* Effect.tryPromise({
+        try: () =>
+          restoreBackup((file, current, total) => {
+            updateSplashStatus(
+              'Restoring backup',
+              `${file} (${current}/${total})`
+            );
+            updateSplashProgress(current, total, '');
+          }),
+        catch: (cause) =>
+          new UpdateError({
+            message: `Failed to restore startup backup: ${formatError(cause)}`,
+            cause,
+          }),
+      });
 
-    // Remove cached app updates
-    updateSplashStatus('Cleaning up...');
-    await new Promise((resolve, _) =>
-      removeCachedAppUpdates()
-        .then(resolve)
-        .catch(() => {
-          console.error('[chore] Failed to remove cached app updates');
-          resolve(void 0);
-        })
-    );
+      // Run any migrations if necessary
+      updateSplashStatus('Running migrations...');
+      yield* executeMigrations().pipe(
+        Effect.mapError(
+          (cause) =>
+            new UpdateError({
+              message: `Failed to run startup migrations: ${cause.message}`,
+              cause,
+            })
+        )
+      );
 
-    // If addons need reinstallation (node_modules were skipped during backup)
-    if (backupResult.needsAddonReinstall) {
-      updateSplashStatus('Reinstalling addon dependencies...');
-      try {
-        await reinstallAddonDependencies((addonName, current, total) => {
+      // Remove cached app updates
+      updateSplashStatus('Cleaning up...');
+      yield* Effect.tryPromise({
+        try: () => removeCachedAppUpdates(),
+        catch: (cause) =>
+          new UpdateError({
+            message: `Failed to remove cached app updates: ${formatError(cause)}`,
+            cause,
+          }),
+      }).pipe(
+        Effect.catchAll((error) =>
+          logger.error('[chore] Failed to remove cached app updates', error)
+        )
+      );
+
+      // If addons need reinstallation (node_modules were skipped during backup)
+      if (backupResult.needsAddonReinstall) {
+        updateSplashStatus('Reinstalling addon dependencies...');
+        yield* reinstallAddonDependencies((addonName, current, total) => {
           updateSplashStatus(
             'Installing addon dependencies',
             `${addonName} (${current}/${total})`
           );
           updateSplashProgress(current, total, '');
         });
-      } catch (error) {
-        console.error(
-          '[startup] Failed to reinstall addon dependencies:',
-          error
-        );
-        // Continue anyway - addons may still work or can be reinstalled later
       }
-    }
 
-    // Dedicated online system update task (UMU and future non-app updaters).
-    updateSplashStatus('Checking system components...');
-    const updaterCallbacks: UpdaterCallbacks = {
-      onStatus: (text: string, subtext?: string) => {
-        updateSplashStatus(text, subtext);
-      },
-      onProgress: (current: number, total: number, speed: string) => {
-        updateSplashProgress(current, total, speed);
-      },
-    };
-    await createDefaultSystemUpdateManager().updateOnlineSystem(
-      updaterCallbacks
-    );
+      // Dedicated online system update task (installer/setup, UMU, and future system updaters)
+      updateSplashStatus('Checking for system updates...');
+      const updaterCallbacks: UpdaterCallbacks = {
+        onStatus: (text: string, subtext?: string) => {
+          updateSplashStatus(text, subtext);
+        },
+        onProgress: (current: number, total: number, speed: string) => {
+          updateSplashProgress(current, total, speed);
+        },
+      };
+      const updateResults =
+        yield* createDefaultSystemUpdateManager().updateOnlineSystem(
+          updaterCallbacks
+        );
 
-    // Final status before main window loads
-    updateSplashStatus('Starting application...');
-  } finally {
-    splashTargetWindow = null;
-    // Ensure splash window is closed if it was created
-    closeSplashWindow();
-  }
+      shutdownPending = requiresSystemUpdateShutdown(updateResults);
+
+      // Final status before main window loads (skip when installer update will exit)
+      if (!shutdownPending) {
+        updateSplashStatus('Starting application...');
+      }
+
+      return { shutdownPending };
+    })
+  );
 }

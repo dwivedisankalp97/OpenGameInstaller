@@ -1,8 +1,17 @@
-import { ipcMain } from 'electron';
+import { Effect } from 'effect';
 import { setPowerSaveBlockActive } from '@/electron/lib/power-save.js';
+import { procedure, router } from '@/electron/rpc/router-core.js';
+import { runEffectBoundary } from '@/electron/runtime.js';
+import { ElectronRpc } from '@/lib/electron-rpc.js';
 
 export function registerPowerSaveHandlers() {
-  ipcMain.handle('power-save:set-active', (_, active: boolean) => {
-    setPowerSaveBlockActive(active);
-  });
+  return router(
+    procedure(ElectronRpc.powerSave.setActive, (active: boolean) =>
+      runEffectBoundary(
+        Effect.sync(() => setPowerSaveBlockActive(active)).pipe(
+          Effect.catchAll(() => Effect.void)
+        )
+      )
+    )
+  );
 }

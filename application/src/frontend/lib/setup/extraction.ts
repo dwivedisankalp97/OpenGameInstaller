@@ -1,120 +1,164 @@
+import { FileSystemError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
 import { basename } from '@/frontend/lib/core/fs';
-import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
+import { electronRpc } from '@/frontend/lib/electron-rpc';
 
-/**
- * Resolves the path to a RAR archive for debrid DDL flows. Handles a direct
- * file path, or a download directory (multi-file) by scanning the folder.
- */
-export async function resolveRarArchivePath(
+const logger = createLogger(LOGGER_PREFIXES.frontend);
+
+const fsEffect = <A>(
+  operation: Effect.Effect<A, unknown>,
+  message: string,
+  path?: string
+): Effect.Effect<A, FileSystemError> =>
+  operation.pipe(
+    Effect.mapError((cause) => new FileSystemError({ message, path, cause }))
+  );
+
+/** Resolves a RAR path from a direct file, downloaded directory, or file metadata. */
+export function resolveRarArchivePath(
   downloadPath: string,
   filesMeta?: { name: string }[]
-): Promise<string | null> {
+) {
   const trimmed = downloadPath.replace(/[\/\\]+$/, '');
   const base = basename(trimmed);
   if (/\.rar$/i.test(base)) {
-    return trimmed;
+    return Effect.succeed<string | null>(trimmed);
   }
-  try {
-    const list = await window.electronAPI.fs.getFilesInDir(trimmed);
-    const rar = list.find((f) => /\.rar$/i.test(f));
-    if (rar) return trimmed + '/' + rar;
-  } catch {
-    // not a directory or unreadable
-  }
-  const fromMeta = filesMeta?.find((f) => /\.rar$/i.test(f.name));
-  if (fromMeta) return trimmed + '/' + fromMeta.name;
-  return null;
+
+  return fsEffect(
+    electronRpc.fs.getFilesInDir(trimmed),
+    'Failed to inspect the downloaded directory.',
+    trimmed
+  ).pipe(
+    Effect.map((files) => {
+      const rar = files.find((file) => /\.rar$/i.test(file));
+      if (rar) return `${trimmed}/${rar}`;
+      const fromMeta = filesMeta?.find((file) => /\.rar$/i.test(file.name));
+      return fromMeta ? `${trimmed}/${fromMeta.name}` : null;
+    }),
+    Effect.catchAll(() => {
+      const fromMeta = filesMeta?.find((file) => /\.rar$/i.test(file.name));
+      return Effect.succeed(fromMeta ? `${trimmed}/${fromMeta.name}` : null);
+    })
+  );
 }
 
-export async function drillDownSingleDirectories(
+export function drillDownSingleDirectories(
   startDir: string,
   maxDepth: number = 10
-): Promise<string> {
-  try {
+) {
+  return Effect.gen(function* () {
     let currentDir = startDir;
-    let filesInDir: string[] =
-      await window.electronAPI.fs.getFilesInDir(currentDir);
-    if (filesInDir.length === 1) {
-      let depth = 0;
-      while (filesInDir.length === 1 && depth < maxDepth) {
-        const nextPath = currentDir + '/' + filesInDir[0];
-        let stat: { isDirectory: boolean } | undefined;
-        try {
-          stat = window.electronAPI.fs.stat(nextPath);
-        } catch (e) {
-          console.error('Failed to stat path:', nextPath, e);
-          break;
-        }
-        if (!stat || !stat.isDirectory) break;
-        currentDir = nextPath;
-        filesInDir = await window.electronAPI.fs.getFilesInDir(currentDir);
-        depth++;
-      }
+    let filesInDir = yield* fsEffect(
+      electronRpc.fs.getFilesInDir(currentDir),
+      'Failed to inspect extraction output.',
+      currentDir
+    );
+
+    for (let depth = 0; filesInDir.length === 1 && depth < maxDepth; depth++) {
+      const nextPath = `${currentDir}/${filesInDir[0]}`;
+      const stat = yield* Effect.try({
+        try: () => window.electronAPI.fs.stat(nextPath),
+        catch: (cause) =>
+          new FileSystemError({
+            message: 'Failed to inspect extracted path.',
+            path: nextPath,
+            cause,
+          }),
+      });
+      if (!stat?.isDirectory) break;
+      currentDir = nextPath;
+      filesInDir = yield* fsEffect(
+        electronRpc.fs.getFilesInDir(currentDir),
+        'Failed to inspect extraction output.',
+        currentDir
+      );
     }
+
     return currentDir;
-  } catch (e) {
-    console.error('Failed to traverse directories from:', startDir, e);
-    return startDir;
-  }
+  }).pipe(
+    Effect.tapError((error) =>
+      logger.error('Failed to traverse directories from:', startDir, error)
+    ),
+    Effect.catchAll(() => Effect.succeed(startDir))
+  );
 }
 
-export async function unrarAndReturnOutputDir(params: {
+export function unrarAndReturnOutputDir(params: {
   rarFilePath: string;
   outputBaseDir: string;
   downloadId: string;
-}): Promise<string> {
+}) {
   const { rarFilePath, outputBaseDir, downloadId } = params;
-  console.log('Extracting RAR file:', rarFilePath, 'to', outputBaseDir);
-  const extractedDir: string = await window.electronAPI.fs.unrar({
-    outputDir: outputBaseDir,
-    rarFilePath,
-    downloadId,
+  return Effect.gen(function* () {
+    yield* logger.info(
+      'Extracting RAR file:',
+      rarFilePath,
+      'to',
+      outputBaseDir
+    );
+    const extractedDir = yield* fsEffect(
+      electronRpc.fs.unrar({
+        outputDir: outputBaseDir,
+        rarFilePath,
+        downloadId,
+      }),
+      'Failed to extract RAR file.',
+      rarFilePath
+    );
+    yield* Effect.try({
+      try: () => window.electronAPI.fs.delete(rarFilePath),
+      catch: (cause) =>
+        new FileSystemError({
+          message: 'Failed to delete extracted RAR file.',
+          path: rarFilePath,
+          cause,
+        }),
+    }).pipe(
+      Effect.tapError((error) =>
+        logger.error(error.message, rarFilePath, error.cause)
+      ),
+      Effect.ignore
+    );
+    return extractedDir;
   });
-  if (!extractedDir) {
-    throw new Error('RAR extraction did not return an output directory');
-  }
-  try {
-    if (rarFilePath) {
-      window.electronAPI.fs.delete(rarFilePath);
-      console.log('RAR file deleted:', rarFilePath);
-    }
-  } catch (error) {
-    console.error('Failed to delete RAR file:', rarFilePath, error);
-  }
-  return extractedDir;
 }
 
-export async function unzipAndReturnOutputDir(params: {
+export function unzipAndReturnOutputDir(params: {
   zipFilePath: string;
   outputDirBase: string;
   downloadId: string;
-}): Promise<string> {
+}) {
   const { zipFilePath, outputDirBase, downloadId } = params;
-  console.log('Extracting ZIP file:', zipFilePath);
-  let queriedOutput: string | null;
-  try {
-    queriedOutput = await window.electronAPI.fs.unzip({
-      zipFilePath,
-      outputDir: outputDirBase,
-      downloadId,
-    });
-  } catch (error) {
-    throw new Error(
-      normalizeErrorMessage(error, 'Failed to extract ZIP file')
+  return Effect.gen(function* () {
+    yield* logger.info('Extracting ZIP file:', zipFilePath);
+    const queriedOutput = yield* fsEffect(
+      electronRpc.fs.unzip({
+        zipFilePath,
+        outputDir: outputDirBase,
+        downloadId,
+      }),
+      'Failed to extract ZIP file.',
+      zipFilePath
     );
-  }
-  if (!queriedOutput) {
-    throw new Error('ZIP extraction did not return an output directory');
-  }
-  let outputDir = queriedOutput;
-  console.log('ZIP file extracted successfully');
-  outputDir = await drillDownSingleDirectories(outputDir, 10);
-  outputDir = outputDir + '/';
-  try {
-    window.electronAPI.fs.delete(zipFilePath);
-    console.log('ZIP file deleted:', zipFilePath);
-  } catch (error) {
-    console.error('Failed to delete ZIP file:', zipFilePath, error);
-  }
-  return outputDir;
+    if (!queriedOutput) return undefined;
+
+    const outputDir = `${yield* drillDownSingleDirectories(queriedOutput, 10)}/`;
+    yield* Effect.try({
+      try: () => window.electronAPI.fs.delete(zipFilePath),
+      catch: (cause) =>
+        new FileSystemError({
+          message: 'Failed to delete extracted ZIP file.',
+          path: zipFilePath,
+          cause,
+        }),
+    }).pipe(
+      Effect.tapError((error) =>
+        logger.error(error.message, zipFilePath, error.cause)
+      ),
+      Effect.ignore
+    );
+    return outputDir;
+  });
 }

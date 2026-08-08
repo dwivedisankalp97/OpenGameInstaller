@@ -1,26 +1,31 @@
+import type { LibraryInfo } from '@ogi-sdk/connect';
+import { AddonError, FileSystemError, formatError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { exec } from 'child_process';
-import { __dirname } from '@/electron/manager/manager.paths.js';
-import { join } from 'path';
+import { Effect } from 'effect';
+import { app, BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as fsPromises from 'fs/promises';
-import path from 'path';
 import {
-  existsSync,
-  readdirSync,
-  statSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
+  readdirSync,
   rmSync,
+  statSync,
 } from 'original-fs';
-import type { LibraryInfo } from '@ogi-sdk/connect';
-import { app, BrowserWindow } from 'electron';
-import { sendNotification } from '@/electron/main.js';
+import path, { dirname, isAbsolute, join, resolve } from 'path';
 import semver from 'semver';
-import { Addon } from '@/electron/manager/manager.addon.js';
+import { loadMarketplace } from '@/electron/handlers/handler.addon.js';
 import {
-  getAddonInstallName,
-  resolveAddonPath,
-} from '@/electron/manager/manager.addon-paths.js';
+  normalizeAddonLink,
+  parseAddonLink,
+} from '@/electron/lib/addon-links.js';
+import { sendNotification } from '@/electron/main.js';
+import { Addon } from '@/electron/manager/manager.addon.js';
+import { __dirname } from '@/electron/manager/manager.paths.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
 
 const UMU_RELEASES_URL =
   'https://api.github.com/repos/Open-Wine-Components/umu-launcher/releases/latest';
@@ -182,9 +187,12 @@ function writeUmuLastCheckTimestamp(timestamp = Date.now()): void {
     }
     fs.writeFileSync(UMU_LAST_CHECK_FILE, `${timestamp}\n`);
   } catch (error) {
-    console.warn('[umu] Failed to persist last background check timestamp', {
-      error,
-    });
+    logger.sync.warn(
+      '[umu] Failed to persist last background check timestamp',
+      {
+        error,
+      }
+    );
   }
 }
 
@@ -203,27 +211,32 @@ function getUmuDelayUntilNextCheck(): number {
 
 async function runUmuBackgroundCheck(reason: 'startup' | 'scheduled') {
   if (umuBackgroundCheckInProgress) {
-    console.log('[umu] Background check already in progress, skipping trigger');
+    logger.sync.info(
+      '[umu] Background check already in progress, skipping trigger'
+    );
     return;
   }
 
   umuBackgroundCheckInProgress = true;
   try {
-    console.log(`[umu] Running background UMU update check (${reason})`);
+    logger.sync.info(`[umu] Running background UMU update check (${reason})`);
     const result = await downloadLatestUmu();
     if (!result.success) {
-      console.warn('[umu] Background UMU update check failed:', result.error);
+      logger.sync.warn(
+        '[umu] Background UMU update check failed:',
+        result.error
+      );
       return;
     }
 
     if (result.updated) {
-      console.log(
+      logger.sync.info(
         `[umu] Background update applied (${result.currentVersion ?? 'none'} -> ${result.latestVersion ?? 'unknown'})`
       );
       return;
     }
 
-    console.log(
+    logger.sync.info(
       `[umu] Background check complete: already up to date (${result.latestVersion ?? result.currentVersion ?? 'unknown'})`
     );
   } finally {
@@ -256,7 +269,7 @@ export function startUmuBackgroundUpdater() {
   if (delayMs === 0) {
     void runUmuBackgroundCheck('startup');
     startUmuRecurringInterval();
-    console.log('[umu] Background updater started (3 day cadence)');
+    logger.sync.info('[umu] Background updater started (3 day cadence)');
     return;
   }
 
@@ -267,7 +280,7 @@ export function startUmuBackgroundUpdater() {
   }, delayMs);
   umuBackgroundCheckTimeout.unref?.();
 
-  console.log(
+  logger.sync.info(
     `[umu] Background updater scheduled to run in ${Math.ceil(
       delayMs / (1000 * 60)
     )} minute(s), then every 3 days`
@@ -288,10 +301,6 @@ export function stopUmuBackgroundUpdater() {
 
 // check if NixOS using command -v nixos-rebuild
 export let IS_NIXOS = false;
-export let STEAMTINKERLAUNCH_PATH = join(
-  __dirname,
-  'bin/steamtinkerlaunch/steamtinkerlaunch'
-);
 
 function detectNixOS(): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
@@ -309,45 +318,9 @@ function detectNixOS(): Promise<boolean> {
   });
 }
 
-async function fetch_STLPath() {
-  return new Promise<void>((resolve) => {
-    exec('which steamtinkerlaunch', (error, stdout, stderr) => {
-      if (error) {
-        console.error(`exec error: ${error}`);
-        resolve();
-        return;
-      }
-      if (stderr) {
-        console.error(`stderr: ${stderr}`);
-        resolve();
-        return;
-      }
-
-      // The path will be returned as a string in stdout.
-      const path = stdout.trim(); // Remove any extra newlines or spaces.
-      STEAMTINKERLAUNCH_PATH = path;
-      resolve();
-    });
-  });
-}
-
 export const startupEnvironmentReady = (async () => {
   IS_NIXOS = await detectNixOS();
-  console.log('NIXOS: ' + IS_NIXOS);
-
-  if (IS_NIXOS) {
-    await fetch_STLPath();
-  }
-
-  if (STEAMTINKERLAUNCH_PATH === '') {
-    STEAMTINKERLAUNCH_PATH = join(
-      __dirname,
-      'bin/steamtinkerlaunch/steamtinkerlaunch'
-    );
-    console.error(
-      'STEAMTINKERLAUNCH_PATH is empty. Using default path to prevent issues.'
-    );
-  }
+  logger.sync.info('NIXOS: ' + IS_NIXOS);
 })();
 
 // Directories to skip during restore (same as backup - node_modules will be reinstalled)
@@ -391,11 +364,11 @@ async function* copyDirectoryAsyncRestore(
 ): AsyncGenerator<{ file: string; success: boolean; error?: string }> {
   if (!existsSync(source)) return;
 
-  let stat;
+  let stat: ReturnType<typeof statSync>;
   try {
     stat = statSync(source);
   } catch (err: any) {
-    console.error(`[backup] Failed to stat ${source}: ${err.message}`);
+    logger.sync.error(`[backup] Failed to stat ${source}: ${err.message}`);
     yield { file: source, success: false, error: err.message };
     return;
   }
@@ -406,7 +379,7 @@ async function* copyDirectoryAsyncRestore(
       copyFileSync(source, destination);
       yield { file: source, success: true };
     } catch (error: any) {
-      console.error(`[backup] Failed to copy ${source}: ${error.message}`);
+      logger.sync.error(`[backup] Failed to copy ${source}: ${error.message}`);
       yield { file: source, success: false, error: error.message };
     }
     return;
@@ -421,7 +394,7 @@ async function* copyDirectoryAsyncRestore(
     const entries = readdirSync(source);
     for (const entry of entries) {
       if (dirsToSkipRestore.includes(entry)) {
-        console.log(`[backup] Skipping ${entry} (will be reinstalled)`);
+        logger.sync.info(`[backup] Skipping ${entry} (will be reinstalled)`);
         continue;
       }
 
@@ -432,7 +405,7 @@ async function* copyDirectoryAsyncRestore(
       yield* copyDirectoryAsyncRestore(srcPath, destPath);
     }
   } catch (error: any) {
-    console.error(
+    logger.sync.error(
       `[backup] Failed to read directory ${source}: ${error.message}`
     );
     yield { file: source, success: false, error: error.message };
@@ -450,6 +423,20 @@ export async function restoreBackup(
     return { needsAddonReinstall: false };
   }
 
+  if (process.platform === 'linux') {
+    logger.sync.info('[backup] Skipping setup backup restore on Linux.');
+    try {
+      rmSync(backupDir, { recursive: true, force: true });
+      logger.sync.info('[backup] Removed stale Linux update backup.');
+    } catch (deleteError: any) {
+      logger.sync.warn(
+        '[backup] Could not delete stale Linux update backup:',
+        deleteError.message
+      );
+    }
+    return { needsAddonReinstall: false };
+  }
+
   const flagPath = join(backupDir, 'needs-addon-reinstall.flag');
   needsAddonReinstall = existsSync(flagPath);
 
@@ -458,14 +445,14 @@ export async function restoreBackup(
   // retry the deletion.
   const restoreCompleteFlagPath = join(backupDir, 'restore-complete.flag');
   if (existsSync(restoreCompleteFlagPath)) {
-    console.log(
+    logger.sync.info(
       '[backup] Restore already completed, retrying backup directory cleanup...'
     );
     try {
       rmSync(backupDir, { recursive: true, force: true });
-      console.log('[backup] Backup directory cleaned up successfully.');
+      logger.sync.info('[backup] Backup directory cleaned up successfully.');
     } catch (deleteError: any) {
-      console.warn(
+      logger.sync.warn(
         '[backup] Could not delete backup directory:',
         deleteError.message
       );
@@ -473,10 +460,10 @@ export async function restoreBackup(
     return { needsAddonReinstall };
   }
 
-  // Check for addon reinstall flag (works for both Windows and Linux)
+  // Check for addon reinstall flag.
   if (needsAddonReinstall) {
     needsAddonReinstall = true;
-    console.log('[backup] Addon reinstall flag found');
+    logger.sync.info('[backup] Addon reinstall flag found');
     try {
       fs.unlinkSync(flagPath);
     } catch {
@@ -485,7 +472,7 @@ export async function restoreBackup(
   }
 
   // Restore the backup asynchronously
-  console.log('[backup] Restoring backup...');
+  logger.sync.info('[backup] Restoring backup...');
   try {
     // Get list of files/directories to restore
     const filesToRestore = readdirSync(backupDir).filter(
@@ -493,7 +480,7 @@ export async function restoreBackup(
     );
 
     if (filesToRestore.length === 0) {
-      console.log('[backup] No files to restore');
+      logger.sync.info('[backup] No files to restore');
       // Clean up empty backup directory
       try {
         rmSync(backupDir, { recursive: true, force: true });
@@ -510,7 +497,7 @@ export async function restoreBackup(
       totalFiles += countFilesToRestore(source);
     }
 
-    console.log(`[backup] Total files to restore: ${totalFiles}`);
+    logger.sync.info(`[backup] Total files to restore: ${totalFiles}`);
 
     let restoredFiles = 0;
     let failedFiles: string[] = [];
@@ -521,11 +508,11 @@ export async function restoreBackup(
       const destination = join(__dirname, file);
 
       if (!existsSync(source)) {
-        console.log(`[backup] Skipping ${file} (does not exist)`);
+        logger.sync.info(`[backup] Skipping ${file} (does not exist)`);
         continue;
       }
 
-      console.log(`[backup] Restoring ${file}`);
+      logger.sync.info(`[backup] Restoring ${file}`);
 
       // Copy files asynchronously with progress
       for await (const result of copyDirectoryAsyncRestore(
@@ -549,7 +536,7 @@ export async function restoreBackup(
     }
 
     if (failedFiles.length > 0) {
-      console.warn(
+      logger.sync.warn(
         `[backup] Failed to restore ${failedFiles.length} files:`,
         failedFiles.slice(0, 10)
       );
@@ -567,26 +554,26 @@ export async function restoreBackup(
     // On Windows, files may still be locked after copying, so we need to handle permission errors
     try {
       rmSync(backupDir, { recursive: true, force: true });
-      console.log('[backup] Backup restored successfully!');
+      logger.sync.info('[backup] Backup restored successfully!');
     } catch (deleteError: any) {
       // If deletion fails due to permissions (common on Windows), log a warning but don't fail.
       // The restore-complete.flag written above ensures the next launch will only retry
       // deletion rather than re-applying the backup.
       if (deleteError.code === 'EPERM' || deleteError.code === 'EBUSY') {
-        console.warn(
+        logger.sync.warn(
           '[backup] Could not delete backup directory immediately (files may be locked). Will retry cleanup on next launch.',
           deleteError.message
         );
       } else {
         // Log but don't throw - allow app to continue
-        console.error(
+        logger.sync.error(
           '[backup] Error deleting backup directory:',
           deleteError.message
         );
       }
     }
   } catch (error: any) {
-    console.error('[backup] Error restoring backup:', error.message);
+    logger.sync.error('[backup] Error restoring backup:', error.message);
     // Don't throw - allow the app to continue even if backup restoration fails
   }
 
@@ -597,35 +584,44 @@ export async function restoreBackup(
  * Reinstalls addon dependencies by running setup scripts for each addon.
  * This is called after an update that skipped node_modules during backup.
  */
-export async function reinstallAddonDependencies(
+export function reinstallAddonDependencies(
   onProgress?: (addon: string, current: number, total: number) => void
-): Promise<void> {
-  console.log('[startup] Reinstalling addon dependencies...');
+): Effect.Effect<void> {
+  return Effect.gen(function* () {
+    logger.sync.info('[startup] Reinstalling addon dependencies...');
 
-  // Check if general config exists
-  const configPath = join(__dirname, 'config/option/general.json');
-  if (!fs.existsSync(configPath)) {
-    console.log('[startup] No general config found, skipping addon reinstall');
-    return;
-  }
+    // Check if general config exists
+    const configPath = join(__dirname, 'config/option/general.json');
+    if (!fs.existsSync(configPath)) {
+      logger.sync.info(
+        '[startup] No general config found, skipping addon reinstall'
+      );
+      return;
+    }
 
-  try {
-    const generalConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    const generalConfig = yield* Effect.try({
+      try: () => JSON.parse(fs.readFileSync(configPath, 'utf-8')),
+      catch: (cause) => cause,
+    });
     const addons = generalConfig.addons as string[] | undefined;
 
     if (!addons || addons.length === 0) {
-      console.log('[startup] No addons configured, skipping reinstall');
+      logger.sync.info('[startup] No addons configured, skipping reinstall');
       return;
     }
 
     let current = 0;
     for (const addon of addons) {
       current++;
-      const addonName = getAddonInstallName(addon);
-      const addonPath = resolveAddonPath(addon);
+      const parsedAddon = parseAddonLink(addon);
+      const addonName = parsedAddon.addonName || 'unknown';
+      const addonPath =
+        parsedAddon.kind === 'local'
+          ? parsedAddon.path
+          : join(__dirname, 'addons', addonName);
 
       if (!fs.existsSync(addonPath)) {
-        console.log(
+        logger.sync.info(
           `[startup] Addon ${addonName} not found at ${addonPath}, skipping`
         );
         continue;
@@ -633,55 +629,55 @@ export async function reinstallAddonDependencies(
 
       // Check if addon.json exists
       if (!fs.existsSync(join(addonPath, 'addon.json'))) {
-        console.log(`[startup] No addon.json for ${addonName}, skipping`);
+        logger.sync.info(`[startup] No addon.json for ${addonName}, skipping`);
         continue;
       }
 
       // Remove the old installation.log to force setup to run
       const installLogPath = join(addonPath, 'installation.log');
       if (fs.existsSync(installLogPath)) {
-        try {
-          fs.unlinkSync(installLogPath);
-          console.log(`[startup] Removed installation.log for ${addonName}`);
-        } catch (err: any) {
-          console.warn(
-            `[startup] Could not remove installation.log for ${addonName}:`,
-            err.message
-          );
-        }
+        yield* Effect.try({
+          try: () => fs.unlinkSync(installLogPath),
+          catch: (error) => error,
+        }).pipe(
+          Effect.tap(() =>
+            logger.info(`[startup] Removed installation.log for ${addonName}`)
+          ),
+          Effect.catchAll((error) =>
+            logger.warn(
+              `[startup] Could not remove installation.log for ${addonName}:`,
+              error
+            )
+          )
+        );
       }
 
       onProgress?.(addonName, current, addons.length);
 
-      console.log(
+      logger.sync.info(
         `[startup] Running setup for addon ${addonName} (${current}/${addons.length})`
       );
-      try {
-        const instance = await Addon.load(addonPath);
-        const success = instance
-          ? await instance.install({ cleanDependencies: true })
-          : false;
-        if (success) {
-          console.log(`[startup] Successfully set up ${addonName}`);
-        } else {
-          console.error(`[startup] Failed to set up ${addonName}`);
-        }
-      } catch (setupError: any) {
-        console.error(
-          `[startup] Error setting up ${addonName}:`,
-          setupError.message
-        );
-        // Continue with other addons
+      const success = yield* Addon.load(addonPath).pipe(
+        Effect.flatMap((instance) => instance.install()),
+        Effect.catchAll((setupError) =>
+          logger
+            .error(`[startup] Error setting up ${addonName}:`, setupError)
+            .pipe(Effect.as(false))
+        )
+      );
+      if (success) {
+        logger.sync.info(`[startup] Successfully set up ${addonName}`);
+      } else {
+        logger.sync.error(`[startup] Failed to set up ${addonName}`);
       }
     }
 
-    console.log('[startup] Addon dependency reinstallation complete');
-  } catch (error: any) {
-    console.error(
-      '[startup] Failed to reinstall addon dependencies:',
-      error.message
-    );
-  }
+    logger.sync.info('[startup] Addon dependency reinstallation complete');
+  }).pipe(
+    Effect.catchAll((error) =>
+      logger.error('[startup] Failed to reinstall addon dependencies:', error)
+    )
+  );
 }
 
 export async function convertLibrary() {
@@ -704,85 +700,153 @@ export async function convertLibrary() {
       data.addonsource = 'steam';
       data.storefront = 'steam';
       fs.writeFileSync(filePath, JSON.stringify(data, null, 4));
-      console.log(`Converted ${file} to new format`);
+      logger.sync.info(`Converted ${file} to new format`);
     }
   }
 }
-async function checkForGitUpdates(repoPath: string): Promise<boolean> {
-  // Change the directory to the repository path and run 'git fetch --dry-run'
-  return new Promise((resolve, _) => {
-    exec(
-      'git fetch --dry-run',
-      {
-        cwd: repoPath,
-        env: { ...process.env, LANG: 'en_US.UTF-8', LD_PRELOAD: '' },
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          sendNotification({
-            message: 'Failed to check for updates',
-            id: Math.random().toString(36).substring(7),
-            type: 'error',
-          });
-          console.log(error);
-          resolve(false);
-          return;
-        }
+function isGitRepository(repoPath: string): boolean {
+  if (!fs.existsSync(repoPath)) {
+    return false;
+  }
 
-        // If stdout is not empty, it means there are updates
-        // auto remove the warning:
-        const output = stdout + stderr;
-        const cleanedOutput = output.replace(/warning: redirecting to .*/, '');
-        console.log(cleanedOutput);
+  const gitPath = join(repoPath, '.git');
+  if (!fs.existsSync(gitPath)) {
+    return false;
+  }
 
-        if (cleanedOutput.trim()) {
-          resolve(true);
-        } else {
-          resolve(false);
-        }
-      }
+  const stat = fs.statSync(gitPath);
+  if (stat.isDirectory()) {
+    return (
+      fs.existsSync(join(gitPath, 'HEAD')) &&
+      fs.existsSync(join(gitPath, 'config'))
     );
-  });
+  }
+
+  if (stat.isFile()) {
+    const gitFile = fs.readFileSync(gitPath, 'utf-8').trim();
+    const match = gitFile.match(/^gitdir:\s*(.+)$/i);
+    if (!match) {
+      return false;
+    }
+    const gitDir = match[1];
+    const resolvedGitDir = isAbsolute(gitDir)
+      ? gitDir
+      : resolve(dirname(gitPath), gitDir);
+    return fs.existsSync(join(resolvedGitDir, 'HEAD'));
+  }
+
+  return false;
 }
 
-export async function checkForAddonUpdates(
+export function checkForAddonUpdates(
   mainWindow: BrowserWindow
-): Promise<void> {
-  if (!fs.existsSync(join(__dirname, 'addons'))) {
-    return;
-  }
-  const generalConfig = JSON.parse(
-    fs.readFileSync(join(__dirname, 'config/option/general.json'), 'utf-8')
-  );
-  const addons = generalConfig.addons as string[];
-  const promises: Promise<void>[] = [];
-  for (const addon of addons) {
-    const addonName = getAddonInstallName(addon);
-    const addonPath = resolveAddonPath(addon);
-
-    if (!fs.existsSync(addonPath + '/.git')) {
-      console.log(`Addon ${addonName} is not a git repository`);
-      continue;
+): Effect.Effect<void, AddonError | FileSystemError> {
+  return Effect.gen(function* () {
+    if (!fs.existsSync(join(__dirname, 'addons'))) {
+      return;
     }
+    const configPath = join(__dirname, 'config/option/general.json');
+    const generalConfig = yield* Effect.try({
+      try: () => JSON.parse(fs.readFileSync(configPath, 'utf-8')),
+      catch: (cause) =>
+        new FileSystemError({
+          message: `Failed to read addon update configuration: ${formatError(cause)}`,
+          path: configPath,
+          cause,
+        }),
+    });
+    const addons = generalConfig.addons as string[];
+    const normalizedAddons = addons.map((addon) => normalizeAddonLink(addon));
+    for (const addonWithMarketplaceUrl of normalizedAddons) {
+      const parsedAddon = parseAddonLink(addonWithMarketplaceUrl);
+      if (parsedAddon.kind === 'local') continue;
+      const addonPath = join(__dirname, 'addons', parsedAddon.addonName);
+      const addonName = parsedAddon.addonName;
 
-    promises.push(
-      (async () => {
-        const isUpdate = await checkForGitUpdates(addonPath);
-        if (isUpdate) {
-          sendNotification({
-            message: `Addon ${addonName} has updates.`,
-            id: Math.random().toString(36).substring(7),
-            type: 'info',
-          });
-          mainWindow?.webContents.send('addon:update-available', addon);
-          console.log(`Addon ${addonName} has updates.`);
+      if (!isGitRepository(addonPath)) {
+        logger.sync.info(
+          `Skipping addon update check for ${addonName}: ${addonPath} is not a valid git repository`
+        );
+        continue;
+      }
+
+      // Get the addon and compare the commit hashes sequentially so duplicate
+      // addon paths cannot race through the shared FETCH_HEAD ref.
+      const addonGit = new Addon.Git({
+        path: addonPath,
+      });
+
+      const localHashResult = yield* Effect.either(addonGit.getCurrentHash());
+      if (localHashResult._tag === 'Left') {
+        logger.sync.error(
+          `[startup] Failed to read the current hash for ${addonName}:`,
+          localHashResult.left
+        );
+        continue;
+      }
+      const localHash = localHashResult.right;
+      let remoteHash = 'latest';
+      let isUpdate = false;
+
+      if (parsedAddon.kind === 'marketplace') {
+        const marketplace = yield* loadMarketplace(parsedAddon.marketplaceUrl);
+        const marketplaceAddon = marketplace.getAddon(parsedAddon.gitUrl);
+        const explicitRef = parsedAddon.explicitRef;
+        if (explicitRef) {
+          const explicitRefResult = yield* Effect.either(
+            addonGit.resolveRemoteRef('origin', explicitRef)
+          );
+          if (explicitRefResult._tag === 'Left') {
+            logger.sync.error(
+              `[startup] Failed to resolve ${explicitRef} for ${addonName}:`,
+              explicitRefResult.left
+            );
+            continue;
+          }
+          remoteHash = explicitRefResult.right;
         } else {
-          console.log(`Addon ${addonName} is up to date.`);
+          remoteHash = marketplaceAddon?.pinnedCommit ?? 'latest';
         }
-      })()
-    );
-  }
-  await Promise.all(promises);
+        isUpdate = localHash !== remoteHash;
+      }
+
+      logger.sync.info(
+        '[startup] Checking update for',
+        addonName,
+        'local:',
+        localHash,
+        'remote:',
+        remoteHash
+      );
+
+      if (remoteHash === 'latest') {
+        // dry fetch dry run - check if updates are available
+        const status = yield* Effect.either(addonGit.fetch());
+        if (status._tag === 'Left') {
+          logger.sync.error(
+            `[startup] Error checking updates for ${addonName}:`,
+            status.left
+          );
+          continue;
+        }
+        isUpdate = !status.right.alreadyUpToDate;
+      }
+      if (isUpdate) {
+        sendNotification({
+          message: `Addon ${addonName} has updates.`,
+          id: Math.random().toString(36).substring(7),
+          type: 'info',
+        });
+        mainWindow?.webContents.send(
+          'addon:update-available',
+          addonWithMarketplaceUrl
+        );
+        logger.sync.info(`Addon ${addonName} has updates.`);
+      } else {
+        logger.sync.info(`Addon ${addonName} is up to date.`);
+      }
+    }
+  });
 }
 
 export async function removeCachedAppUpdates() {
@@ -840,11 +904,11 @@ export async function removeCachedAppUpdates() {
     }
   }
 
-  console.log('[chore] Removed cached app updates');
+  logger.sync.info('[chore] Removed cached app updates');
 }
 
 export async function downloadLatestUmu(): Promise<DownloadLatestUmuResult> {
-  console.log('[umu] Checking local UMU version against latest release');
+  logger.sync.info('[umu] Checking local UMU version against latest release');
 
   let latestVersion = '';
   let installedVersion: string | null = null;

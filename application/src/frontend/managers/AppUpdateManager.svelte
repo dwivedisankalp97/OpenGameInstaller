@@ -1,85 +1,104 @@
 <script lang="ts">
-  import core from '@/frontend/lib/core';
-  import {
-    addonServer,
-    fetchAddonsWithConfigure,
-    findAddonsSupportingStorefront,
-    reconnectClientSdk,
-  } from '@/frontend/utils';
-  import { tryCatch } from '@/frontend/lib/core/tryCatch';
-  import { updatesManager } from '@/frontend/states.svelte';
+import { formatError, UpdateError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
+import core from '@/frontend/lib/core';
+import { runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { updatesManager } from '@/frontend/states.svelte';
+import {
+  addonServer,
+  fetchAddonsWithConfigure,
+  isAddonEventAvailable,
+  queryConnectedAddons,
+  reconnectClientSdk,
+} from '@/frontend/utils';
+import { supportsStorefront } from '@/lib/storefronts';
 
-  let updateCheckRunId = 0;
+const logger = createLogger(LOGGER_PREFIXES.frontend);
 
-  document.addEventListener('addon-runtime-ready', () => {
-    void onAddonRuntimeReady();
+let updateCheckRunId = 0;
+
+document.addEventListener('addon-runtime-ready', () => {
+  void onAddonRuntimeReady();
+});
+
+async function onAddonRuntimeReady() {
+  await runFrontendEffect(
+    Effect.gen(function* () {
+      yield* reconnectClientSdk();
+      yield* fetchAddonsWithConfigure();
+      yield* checkForAppUpdates();
+    }).pipe(
+      Effect.catchAll((error) =>
+        logger.error(
+          'Failed to refresh addon runtime for update checks:',
+          error
+        )
+      )
+    )
+  );
+}
+
+function checkForAppUpdates() {
+  const runId = ++updateCheckRunId;
+  updatesManager.clearAppUpdates();
+  logger.sync.info('checking for app updates');
+
+  const workflow = Effect.gen(function* () {
+    const library = yield* Effect.tryPromise({
+      try: () => core.library.getAllApps(),
+      catch: (cause) =>
+        new UpdateError({
+          message: `Failed to load library: ${formatError(cause)}`,
+        }),
+    });
+    const connectedAddons = yield* queryConnectedAddons();
+    yield* Effect.forEach(
+      library,
+      (app) =>
+        Effect.gen(function* () {
+          const addons = connectedAddons.filter(
+            (addon) =>
+              supportsStorefront(addon.storefronts, app.storefront) &&
+              isAddonEventAvailable(addon, 'check-for-updates')
+          );
+          if (addons.length === 0) return;
+          if (addons.length > 1) {
+            return yield* Effect.fail(
+              new UpdateError({
+                message: 'Multiple clients found to serve this storefront',
+              })
+            );
+          }
+          const update = yield* Effect.tryPromise({
+            try: () =>
+              addonServer.addon(addons[0].id).checkForUpdates({
+                appID: app.appID,
+                storefront: app.storefront,
+                currentVersion: app.version,
+              }) as Promise<{ available: boolean; version: string }>,
+            catch: (cause) =>
+              new UpdateError({
+                message: `Failed to check for updates: ${formatError(cause)}`,
+              }),
+          });
+          if (runId === updateCheckRunId && update.available) {
+            updatesManager.addAppUpdate({
+              appID: app.appID,
+              name: app.name,
+              updateAvailable: true,
+              updateVersion: update.version,
+            });
+          }
+        }).pipe(
+          Effect.catchAll((error) =>
+            logger.error('Error checking for updates for app', app.name, error)
+          )
+        ),
+      { concurrency: 4 }
+    );
   });
 
-  async function onAddonRuntimeReady() {
-    try {
-      await reconnectClientSdk();
-      await fetchAddonsWithConfigure();
-      await checkForAppUpdates();
-    } catch (error) {
-      console.error(
-        'Failed to refresh addon runtime for update checks:',
-        error
-      );
-    }
-  }
-
-  async function checkForAppUpdates() {
-    let library;
-    let runId;
-    try {
-      runId = ++updateCheckRunId;
-      // clear the app updates every time the addon runtime comes up, then repopulate
-      updatesManager.clearAppUpdates();
-      console.log('checking for app updates');
-      library = await core.library.getAllApps();
-    } catch (error) {
-      console.error('Failed to initialize app update check:', error);
-      return;
-    }
-    for (const app of library) {
-      tryCatch(async () => {
-        const addons = await findAddonsSupportingStorefront(
-          app.storefront,
-          'check-for-updates'
-        );
-        if (addons.length === 0) return undefined;
-        if (addons.length > 1) {
-          throw new Error('Multiple clients found to serve this storefront');
-        }
-        const update = (await addonServer
-          .addon(addons[0].id)
-          .checkForUpdates({
-            appID: app.appID,
-            storefront: app.storefront,
-            currentVersion: app.version,
-          })) as { available: boolean; version: string };
-        if (update.available) {
-          return { available: true, version: update.version };
-        }
-        return undefined;
-      }).then((result) => {
-        if (runId !== updateCheckRunId) return;
-
-        if (result.error !== null) {
-          console.error(
-            'Error checking for updates for app',
-            app.name,
-            result.error
-          );
-        } else if (result.data !== undefined) {
-          updatesManager.addAppUpdate({
-            appID: app.appID,
-            name: app.name,
-            updateAvailable: result.data.available,
-            updateVersion: result.data.version,
-          });
-        }
-      });
-    }
-  }
+  return workflow;
+}
 </script>

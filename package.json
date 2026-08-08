@@ -8,13 +8,11 @@
   },
   "scripts": {
     "build": "bun run --filter './packages/*' build",
+
     "release": "bun run --filter './packages/*' release",
-    "dev": "bun run --filter 'application' dev",
-    "dev:source": "powershell -ExecutionPolicy Bypass -File scripts/dev-source.ps1",
-    "setup:check": "powershell -ExecutionPolicy Bypass -File scripts/check-dev-environment.ps1",
-    "setup:install": "powershell -ExecutionPolicy Bypass -File scripts/install-dev-dependencies.ps1",
-    "patch:installed": "powershell -ExecutionPolicy Bypass -File scripts/patch-installed.ps1",
-    "format": "prettier --write \"packages/**/*.{ts,svelte,json}\" \"application/**/*.{ts,svelte,json}\" \"web/**/*.{ts,svelte,json}\" \"test-addon/**/*.{ts,svelte,json}\"",
+    "dev": "bun run --filter 'opengameinstaller-gui' dev",
+    "format": "biome check --write package.json packages application/src application/package.json updater web/src web/scripts web/package.json test-addon --files-ignore-unknown=true",
+    "lint": "biome check package.json packages application/src application/package.json updater web/src web/scripts web/package.json test-addon --files-ignore-unknown=true",
     "typecheck": "bun run --filter './packages/*' build && bun run --filter '*' typecheck"
   },
   "workspaces": [
@@ -25,18 +23,21 @@
     "test-addon"
   ],
   "devDependencies": {
-    "electron": "40.10.2",
-    "prettier": "^3.6.2",
-    "prettier-plugin-svelte": "^3.4.0",
+    "@biomejs/biome": "^2.5.2",
+    "electron": "^43.1.0",
     "typescript": "^5.9.3"
   },
   "overrides": {
     "@types/minimatch": "5.1.2",
-    "@types/node": "^22.15.0"
+    "@types/node": "^22.15.0",
+    "effect": "3.22.0"
   },
   "trustedDependencies": [
     "electron",
     "node-datachannel",
     "sharp"
-  ]
+  ],
+  "dependencies": {
+    "effect": "3.22.0"
+  }
 }

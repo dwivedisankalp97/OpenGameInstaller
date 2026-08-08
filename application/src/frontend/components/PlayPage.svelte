@@ -1,262 +1,279 @@
 <script lang="ts">
-  import type { LibraryInfo, SearchResult } from '@ogi-sdk/connect';
-  import { ConfigurationBuilder } from 'ogi-addon/config';
-  import PlayIcon from '@/frontend/Icons/PlayIcon.svelte';
-  import {
-    currentDownloads,
-    currentStorePageOpened,
-    currentStorePageOpenedStorefront,
-    gamesLaunched,
-    launchGameTrigger,
-    launchOverlayPlayPageReady,
-    setHeaderBackButton,
-    clearHeaderBackButton,
-    createNotification,
-  } from '@/frontend/store';
-  import { onDestroy, onMount, tick } from 'svelte';
-  import SettingsFilled from '@/frontend/Icons/SettingsFilled.svelte';
-  import GameConfiguration from '@/frontend/components/GameConfiguration.svelte';
-  import { fly, slide } from 'svelte/transition';
-  import { quintOut } from 'svelte/easing';
-  import Image from '@/frontend/components/Image.svelte';
-  import {
-    addonServer,
-    fetchAddonsWithConfigure,
-    isAddonEventAvailable,
-    runLaunchAppAddons,
-    runTask,
-    withTimeout,
-  } from '@/frontend/utils';
-  import AddonPicture from '@/frontend/components/AddonPicture.svelte';
-  import { updatesManager, appUpdates } from '@/frontend/states.svelte';
-  import UpdateIcon from '@/frontend/Icons/UpdateIcon.svelte';
-  import UpdateAppModal from '@/frontend/components/built/UpdateAppModal.svelte';
-  import { supportsStorefront } from '@/lib/storefronts';
+import type { LibraryInfo, SearchResult } from '@ogi-sdk/connect';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
+import { ConfigurationBuilder } from 'ogi-addon/config';
+import { onDestroy, onMount, tick } from 'svelte';
+import { quintOut } from 'svelte/easing';
+import { fly, slide } from 'svelte/transition';
+import AddonPicture from '@/frontend/components/AddonPicture.svelte';
+import UpdateAppModal from '@/frontend/components/built/UpdateAppModal.svelte';
+import GameConfiguration from '@/frontend/components/GameConfiguration.svelte';
+import Image from '@/frontend/components/Image.svelte';
+import PlayIcon from '@/frontend/Icons/PlayIcon.svelte';
+import SettingsFilled from '@/frontend/Icons/SettingsFilled.svelte';
+import UpdateIcon from '@/frontend/Icons/UpdateIcon.svelte';
+import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { addToSteam } from '@/frontend/lib/core/steam';
+import { electronRpc } from '@/frontend/lib/electron-rpc';
+import {
+  appUpdates,
+  completeRequiredReadd,
+  getRequiredReadd,
+  queueRequiredReadd,
+  updatesManager,
+} from '@/frontend/states.svelte';
+import {
+  clearHeaderBackButton,
+  createNotification,
+  currentDownloads,
+  currentStorePageOpened,
+  currentStorePageOpenedStorefront,
+  gamesLaunched,
+  launchGameTrigger,
+  launchOverlayPlayPageReady,
+  setHeaderBackButton,
+} from '@/frontend/store.svelte';
+import {
+  addonServer,
+  fetchAddonsWithConfigure,
+  isAddonEventAvailable,
+  runLaunchAppAddons,
+  runTask,
+} from '@/frontend/utils';
+import { supportsStorefront } from '@/lib/storefronts';
 
-  let updateInfo = $derived.by(() => {
-    return updatesManager.getAppUpdate(libraryInfo.appID);
-  });
+const logger = createLogger(LOGGER_PREFIXES.frontend);
 
-  let hasActiveUpdateDownload = $derived(
-    !!$currentDownloads.find(
-      (download) =>
-        download.appID === libraryInfo.appID &&
-        download.status !== 'error' &&
-        download.status !== 'completed' &&
-        download.status !== 'seeding' &&
-        download.status !== 'setup-complete'
-    )
+let updateInfo = $derived.by(() => {
+  return updatesManager.getAppUpdate(libraryInfo.appID);
+});
+
+let hasActiveUpdateDownload = $derived(
+  !!$currentDownloads.find(
+    (download) =>
+      download.appID === libraryInfo.appID &&
+      download.status !== 'error' &&
+      download.status !== 'completed' &&
+      download.status !== 'seeding' &&
+      download.status !== 'setup-complete'
+  )
+);
+
+let isUpdateDismissed = $derived.by(() => {
+  if (!updateInfo?.updateVersion) return false;
+  return updatesManager.isAppUpdateDismissed(
+    libraryInfo.appID,
+    updateInfo.updateVersion
   );
+});
 
-  let isUpdateDismissed = $derived.by(() => {
-    if (!updateInfo?.updateVersion) return false;
-    return updatesManager.isAppUpdateDismissed(
-      libraryInfo.appID,
-      updateInfo.updateVersion
-    );
-  });
+let showUpdateModal = $state(false);
 
-  let showUpdateModal = $state(false);
+interface Props {
+  libraryInfo: LibraryInfo;
+  exitPlayPage: () => void;
+}
 
-  interface Props {
-    libraryInfo: LibraryInfo;
-    exitPlayPage: () => void;
-  }
+let { libraryInfo = $bindable(), exitPlayPage }: Props = $props();
 
-  let { libraryInfo = $bindable(), exitPlayPage }: Props = $props();
-
-  let requiresSteamReadd = $derived(
+let requiresSteamReadd = $derived(
+  libraryInfo.umu?.steamShortcutReaddId !== undefined ||
     appUpdates.requiredReadds.some((r) => r.appID === libraryInfo.appID)
-  );
-  let os = $state('');
-  let isMigratingToUmu = $state(false);
-  let needsUmuSetup = $derived.by(() => {
-    const isLinux = os === 'linux';
-    const isWindowsExecutable = libraryInfo.launchExecutable
-      .toLowerCase()
-      .endsWith('.exe');
-    const needsUmu = !libraryInfo.umu;
-    return isLinux && isWindowsExecutable && needsUmu;
-  });
-  let needsUmuMigration = $derived(needsUmuSetup);
+);
+let os = $state('');
+let isMigratingToUmu = $state(false);
+let needsUmuSetup = $derived.by(() => {
+  const isLinux = os === 'linux';
+  const isWindowsExecutable = libraryInfo.launchExecutable
+    .toLowerCase()
+    .endsWith('.exe');
+  const needsUmu = !libraryInfo.umu;
+  return isLinux && isWindowsExecutable && needsUmu;
+});
+let needsUmuMigration = $derived(needsUmuSetup);
 
-  async function doesLinkExist(url: string | undefined) {
-    if (!url) return false;
-    const response = await window.electronAPI.app.axios({
+async function doesLinkExist(url: string | undefined) {
+  if (!url) return false;
+  const response = await runFrontendEffect(
+    electronRpc.app.axios({
       method: 'get',
       url: url,
       headers: {
         'Accept-Language': 'en-US,en;q=0.5',
       },
-    });
-    return response.status === 200;
-  }
+    })
+  );
+  return response.status === 200;
+}
 
-  let playButton: HTMLButtonElement | undefined = $state(undefined);
-  let openedGameConfiguration = $state(false);
+let playButton: HTMLButtonElement | undefined = $state(undefined);
+let openedGameConfiguration = $state(false);
 
-  async function launchGame() {
-    if ($gamesLaunched[libraryInfo.appID]) return;
-    if (!playButton) return;
-    console.log('Launching game with appID: ' + libraryInfo.appID);
-    playButton.setAttribute('data-error', 'false');
+async function launchGame() {
+  if ($gamesLaunched[libraryInfo.appID]) return;
+  if (!playButton) return;
+  logger.sync.info('Launching game with appID: ' + libraryInfo.appID);
+  playButton.setAttribute('data-error', 'false');
 
-    // Fire of the addon launch-app event first
+  // Fire of the addon launch-app event first
 
+  gamesLaunched.update((games) => {
+    games[libraryInfo.appID] = 'launching';
+    return games;
+  });
+
+  playButton.disabled = true;
+  playButton.querySelector('svg')!!.style.display = 'none';
+  playButton.querySelector('p')!!.textContent = 'WAITING';
+  try {
+    logger.sync.info('launching pre-launch');
+    logger.sync.info('launchApp', libraryInfo);
+    await runFrontendEffect(runLaunchAppAddons(libraryInfo, 'pre'));
+  } catch (error) {
+    logger.sync.error(error);
+    // remove the game from the gamesLaunched state first so the play button is restored
     gamesLaunched.update((games) => {
-      games[libraryInfo.appID] = 'launching';
+      delete games[libraryInfo.appID];
       return games;
     });
-
-    playButton.disabled = true;
-    playButton.querySelector('svg')!!.style.display = 'none';
-    playButton.querySelector('p')!!.textContent = 'WAITING';
-    try {
-      console.log('launching pre-launch');
-      console.log('launchApp', libraryInfo);
-      await runLaunchAppAddons(libraryInfo, 'pre');
-    } catch (error) {
-      console.error(error);
-      // remove the game from the gamesLaunched state first so the play button is restored
-      gamesLaunched.update((games) => {
-        delete games[libraryInfo.appID];
-        return games;
-      });
-      // wait for the DOM to update so playButton is restored
-      await tick();
-      if (playButton) {
-        playButton.setAttribute('data-error', 'true');
-      }
-      return;
+    // wait for the DOM to update so playButton is restored
+    await tick();
+    if (playButton) {
+      playButton.setAttribute('data-error', 'true');
     }
-
-    console.log('pre-launch complete');
-
-    await window.electronAPI.app.launchGame('' + libraryInfo.appID);
-
-    console.log('launchGame complete');
-    if (!window.electronAPI.fs.exists('./internals')) {
-      window.electronAPI.fs.mkdir('./internals');
-      window.electronAPI.fs.write(
-        './internals/apps.json',
-        JSON.stringify([], null, 2)
-      );
-    }
-
-    // reorders the recent launched apps to the front of the list
-    if (window.electronAPI.fs.exists('./internals/apps.json')) {
-      let appsOrdered: number[] = JSON.parse(
-        window.electronAPI.fs.read('./internals/apps.json')
-      );
-      // remove the appID from the list
-      appsOrdered = appsOrdered.filter((id) => id !== libraryInfo.appID);
-      // add it to the front
-      appsOrdered.unshift(libraryInfo.appID);
-      window.electronAPI.fs.write(
-        './internals/apps.json',
-        JSON.stringify(appsOrdered, null, 2)
-      );
-    }
+    return;
   }
 
-  onMount(() => {
-    launchOverlayPlayPageReady.set(libraryInfo.appID);
-  });
+  logger.sync.info('pre-launch complete');
 
-  const unsubscribe2 = launchGameTrigger.subscribe((game) => {
-    console.log('launchGameTrigger', libraryInfo.appID);
-    if (game === libraryInfo.appID) {
-      launchGame();
-      launchGameTrigger.set(undefined);
-    }
-  });
+  await runFrontendEffect(electronRpc.app.launchGame('' + libraryInfo.appID));
 
-  const unsubscribe = gamesLaunched.subscribe((games) => {
-    if (!playButton) return;
-    // wait for playButton to be defined
-    if (!games[libraryInfo.appID]) {
-      playButton.disabled = false;
-      playButton.querySelector('p')!!.textContent = 'PLAY';
-      playButton.querySelector('svg')!!.style.display = 'block';
-      return;
-    }
-    if (games[libraryInfo.appID] === 'error') {
-      console.log('Error launching game');
-      playButton.disabled = false;
-      playButton.querySelector('p')!!.textContent = 'ERROR';
-      playButton.querySelector('svg')!!.style.display = 'none';
-      return;
-    }
-    if (games[libraryInfo.appID] === 'launching') {
-      playButton.disabled = true;
-      playButton.querySelector('p')!!.textContent = 'WAITING';
-      playButton.querySelector('svg')!!.style.display = 'none';
-      return;
-    }
-    if (games[libraryInfo.appID] === 'launched') {
-      playButton.disabled = true;
-      playButton.querySelector('p')!!.textContent = 'PLAYING';
-      playButton.querySelector('svg')!!.style.display = 'none';
-    }
-  });
-
-  function openGameConfiguration() {
-    openedGameConfiguration = true;
-  }
-
-  function onFinish(data: any) {
-    openedGameConfiguration = false;
-    // set the configuration for the game
-    if (!data) return;
-    libraryInfo.cwd = data.cwd;
-    libraryInfo.launchExecutable = data.launchExecutable;
-    libraryInfo.launchArguments = data.launchArguments;
-    if (libraryInfo.umu && Array.isArray(data.dllOverrides)) {
-      libraryInfo.umu = {
-        ...libraryInfo.umu,
-        dllOverrides:
-          data.dllOverrides.length > 0 ? data.dllOverrides : undefined,
-      };
-    }
+  logger.sync.info('launchGame complete');
+  if (!window.electronAPI.fs.exists('./internals')) {
+    window.electronAPI.fs.mkdir('./internals');
     window.electronAPI.fs.write(
-      './library/' + libraryInfo.appID + '.json',
-      JSON.stringify(libraryInfo, null, 2)
+      './internals/apps.json',
+      JSON.stringify([], null, 2)
     );
   }
 
-  onDestroy(() => {
-    unsubscribe();
-    unsubscribe2();
-    clearHeaderBackButton();
-  });
-
-  function showUmuMigrationCompletePrompt() {
-    document.dispatchEvent(
-      new CustomEvent('input-asked', {
-        detail: {
-          config: new ConfigurationBuilder().build(false),
-          id: `umu-migration-complete-${libraryInfo.appID}`,
-          name: 'UMU Migration Complete',
-          description:
-            "Prefix migration is complete. Remove this game's existing Steam shortcut, then use Add to Steam in OpenGameInstaller so it can be re-added with UMU launch compatibility.",
-        },
-      })
+  // reorders the recent launched apps to the front of the list
+  if (window.electronAPI.fs.exists('./internals/apps.json')) {
+    let appsOrdered: number[] = JSON.parse(
+      window.electronAPI.fs.read('./internals/apps.json')
+    );
+    // remove the appID from the list
+    appsOrdered = appsOrdered.filter((id) => id !== libraryInfo.appID);
+    // add it to the front
+    appsOrdered.unshift(libraryInfo.appID);
+    window.electronAPI.fs.write(
+      './internals/apps.json',
+      JSON.stringify(appsOrdered, null, 2)
     );
   }
+}
 
-  async function migrateToUmu() {
-    if (isMigratingToUmu) return;
-    isMigratingToUmu = true;
+onMount(() => {
+  launchOverlayPlayPageReady.set(libraryInfo.appID);
+});
 
-    try {
-      const steamAppIdResult = await window.electronAPI.app.getSteamAppId(
+const unsubscribe2 = launchGameTrigger.subscribe((game) => {
+  logger.sync.info('launchGameTrigger', libraryInfo.appID);
+  if (game === libraryInfo.appID) {
+    launchGame();
+    launchGameTrigger.set(undefined);
+  }
+});
+
+const unsubscribe = gamesLaunched.subscribe((games) => {
+  if (!playButton) return;
+  // wait for playButton to be defined
+  if (!games[libraryInfo.appID]) {
+    playButton.disabled = false;
+    playButton.querySelector('p')!!.textContent = 'PLAY';
+    playButton.querySelector('svg')!!.style.display = 'block';
+    return;
+  }
+  if (games[libraryInfo.appID] === 'error') {
+    logger.sync.info('Error launching game');
+    playButton.disabled = false;
+    playButton.querySelector('p')!!.textContent = 'ERROR';
+    playButton.querySelector('svg')!!.style.display = 'none';
+    return;
+  }
+  if (games[libraryInfo.appID] === 'launching') {
+    playButton.disabled = true;
+    playButton.querySelector('p')!!.textContent = 'WAITING';
+    playButton.querySelector('svg')!!.style.display = 'none';
+    return;
+  }
+  if (games[libraryInfo.appID] === 'launched') {
+    playButton.disabled = true;
+    playButton.querySelector('p')!!.textContent = 'PLAYING';
+    playButton.querySelector('svg')!!.style.display = 'none';
+  }
+});
+
+function openGameConfiguration() {
+  openedGameConfiguration = true;
+}
+
+function onFinish(data: any) {
+  openedGameConfiguration = false;
+  // set the configuration for the game
+  if (!data) return;
+  libraryInfo.cwd = data.cwd;
+  libraryInfo.launchExecutable = data.launchExecutable;
+  libraryInfo.launchArguments = data.launchArguments;
+  if (libraryInfo.umu && Array.isArray(data.dllOverrides)) {
+    libraryInfo.umu = {
+      ...libraryInfo.umu,
+      dllOverrides:
+        data.dllOverrides.length > 0 ? data.dllOverrides : undefined,
+    };
+  }
+  window.electronAPI.fs.write(
+    './library/' + libraryInfo.appID + '.json',
+    JSON.stringify(libraryInfo, null, 2)
+  );
+}
+
+onDestroy(() => {
+  unsubscribe();
+  unsubscribe2();
+  clearHeaderBackButton();
+});
+
+function showUmuMigrationCompletePrompt() {
+  document.dispatchEvent(
+    new CustomEvent('input-asked', {
+      detail: {
+        config: new ConfigurationBuilder().build(false),
+        id: `umu-migration-complete-${libraryInfo.appID}`,
+        name: 'UMU Migration Complete',
+        description:
+          "Prefix migration is complete. Remove this game's existing Steam shortcut, then use Add to Steam in OpenGameInstaller so it can be re-added with UMU launch compatibility.",
+      },
+    })
+  );
+}
+
+async function migrateToUmu() {
+  if (isMigratingToUmu) return;
+  isMigratingToUmu = true;
+
+  await runFrontendEffect(
+    Effect.gen(function* () {
+      const steamAppIdResult = yield* electronRpc.app.getSteamAppId(
         libraryInfo.appID
       );
-      const oldSteamAppId = steamAppIdResult.success
-        ? steamAppIdResult.appId
-        : undefined;
+      const oldSteamAppId =
+        steamAppIdResult.status === 'success'
+          ? steamAppIdResult.appId
+          : undefined;
 
-      const migrationResult = await window.electronAPI.app.migrateToUmu(
+      const migrationResult = yield* electronRpc.app.migrateToUmu(
         libraryInfo.appID,
         oldSteamAppId
       );
@@ -270,7 +287,7 @@
         return;
       }
 
-      const updatedLibraryInfo = await window.electronAPI.app.getLibraryInfo(
+      const updatedLibraryInfo = yield* electronRpc.app.getLibraryInfo(
         libraryInfo.appID
       );
       if (updatedLibraryInfo) {
@@ -279,15 +296,7 @@
 
       // Queue Steam re-add requirement so the existing banner appears
       // and persistence writes update-state.json automatically.
-      appUpdates.requiredReadds = [
-        ...appUpdates.requiredReadds.filter(
-          (r) => r.appID !== libraryInfo.appID
-        ),
-        {
-          appID: libraryInfo.appID,
-          steamAppId: oldSteamAppId ?? 0,
-        },
-      ];
+      queueRequiredReadd(libraryInfo.appID, oldSteamAppId);
 
       createNotification({
         id: Math.random().toString(36).substring(7),
@@ -295,95 +304,135 @@
         message: 'Successfully migrated game prefix to UMU',
       });
       showUmuMigrationCompletePrompt();
-    } catch (error) {
-      console.error(error);
-      createNotification({
-        id: Math.random().toString(36).substring(7),
-        type: 'error',
-        message: 'Failed to migrate game to UMU',
-      });
-    } finally {
-      isMigratingToUmu = false;
-    }
-  }
-
-  let searchingAddons: { [key: string]: SearchResult[] | undefined } = $state(
-    {}
+    }).pipe(
+      Effect.catchAll((error) =>
+        Effect.sync(() => {
+          logger.sync.error(error);
+          createNotification({
+            id: Math.random().toString(36).substring(7),
+            type: 'error',
+            message: 'Failed to migrate game to UMU',
+          });
+        })
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          isMigratingToUmu = false;
+        })
+      )
+    )
   );
-  let addonsMap: Map<string, { id: string; name: string }> = $state(new Map());
-  let collapsedAddons: Set<string> = $state(new Set());
-  const ADDON_SEARCH_TIMEOUT_MS = 30_000;
+}
 
-  function toggleAddonCollapse(addonId: string) {
-    if (collapsedAddons.has(addonId)) {
-      collapsedAddons.delete(addonId);
-    } else {
-      collapsedAddons.add(addonId);
-    }
-    collapsedAddons = new Set(collapsedAddons);
+function addRequiredReaddToSteam(button: HTMLButtonElement): Promise<void> {
+  const requiredReadd = getRequiredReadd(libraryInfo.appID);
+
+  return runFrontendEffect(
+    addToSteam({
+      appID: libraryInfo.appID,
+      oldSteamAppId:
+        requiredReadd?.steamAppId ?? libraryInfo.umu?.steamShortcutReaddId,
+      button,
+      onSuccess: (warning) => {
+        completeRequiredReadd(libraryInfo.appID);
+        if (libraryInfo.umu) {
+          delete libraryInfo.umu.steamShortcutReaddId;
+          libraryInfo = { ...libraryInfo };
+        }
+        if (warning) {
+          createNotification({
+            id: Math.random().toString(36).substring(7),
+            message: warning,
+            type: 'warning',
+          });
+        }
+      },
+    })
+  );
+}
+
+let searchingAddons: { [key: string]: SearchResult[] | undefined } = $state({});
+let addonsMap: Map<string, { id: string; name: string }> = $state(new Map());
+let collapsedAddons: Set<string> = $state(new Set());
+
+function toggleAddonCollapse(addonId: string) {
+  if (collapsedAddons.has(addonId)) {
+    collapsedAddons.delete(addonId);
+  } else {
+    collapsedAddons.add(addonId);
   }
-  let settledAddons = $derived.by(() => {
-    return (
-      Object.values(searchingAddons).filter((task) => task !== undefined)
-        .length === Object.keys(searchingAddons).length
-    );
-  });
+  collapsedAddons = new Set(collapsedAddons);
+}
+let settledAddons = $derived.by(() => {
+  return (
+    Object.values(searchingAddons).filter((task) => task !== undefined)
+      .length === Object.keys(searchingAddons).length
+  );
+});
 
-  $effect(() => {
-    console.log('searchingAddons', searchingAddons);
-    console.log('settledAddons', settledAddons);
-  });
+$effect(() => {
+  logger.sync.info('searchingAddons', searchingAddons);
+  logger.sync.info('settledAddons', settledAddons);
+});
 
-  onMount(async () => {
-    os = await window.electronAPI.app.getOS();
+onMount(async () => {
+  os = await runFrontendEffect(electronRpc.app.getOS());
 
-    // Set up the header back button
-    console.log('PlayPage mounted, setting header back button');
-    setHeaderBackButton(() => {
-      console.log('Header back button clicked');
-      exitPlayPage();
-    }, 'Back to library');
+  // Set up the header back button
+  logger.sync.info('PlayPage mounted, setting header back button');
+  setHeaderBackButton(() => {
+    logger.sync.info('Header back button clicked');
+    exitPlayPage();
+  }, 'Back to library');
 
-    const addons = await fetchAddonsWithConfigure();
-    addonsMap = new Map(
-      addons.map((addon) => [addon.id, { id: addon.id, name: addon.name }])
-    );
-    const addonsWithStorefront = addons.filter(
-      (addon) =>
-        supportsStorefront(addon.storefronts, libraryInfo.storefront) &&
-        isAddonEventAvailable(addon, 'search')
-    );
+  const addonsResult = await runFrontendEffect(
+    fetchAddonsWithConfigure().pipe(Effect.either)
+  );
+  if (addonsResult._tag === 'Left') {
+    logger.sync.error('Failed to load configured addons:', addonsResult.left);
+    createNotification({
+      id: Math.random().toString(36).substring(7),
+      message: 'Failed to load configured addons',
+      type: 'error',
+    });
+    return;
+  }
+  const addons = addonsResult.right;
+  addonsMap = new Map(
+    addons.map((addon) => [addon.id, { id: addon.id, name: addon.name }])
+  );
+  const addonsWithStorefront = addons.filter(
+    (addon) =>
+      supportsStorefront(addon.storefronts, libraryInfo.storefront) &&
+      isAddonEventAvailable(addon, 'search')
+  );
 
-    if (addonsWithStorefront.length === 0) return;
-    const searchPromises: Promise<void>[] = [];
-    for (const addon of addonsWithStorefront) {
-      searchingAddons[addon.id] = undefined;
-      searchPromises.push(
-        withTimeout(
-          addonServer.addon(addon.id).search({
-            appID: libraryInfo.appID,
-            storefront: libraryInfo.storefront,
-            for: 'task',
-          }) as Promise<SearchResult[]>,
-          ADDON_SEARCH_TIMEOUT_MS,
-          `${addon.name} task search`
-        )
-          .then((tasks) => {
-            console.log('tasks', tasks);
-            searchingAddons[addon.id] = tasks;
-          })
-          .catch((ex) => {
-            console.error(ex);
-            searchingAddons[addon.id] = [];
-          })
-      );
-    }
-    await Promise.allSettled(searchPromises);
-  });
+  if (addonsWithStorefront.length === 0) return;
+  for (const addon of addonsWithStorefront) {
+    searchingAddons[addon.id] = undefined;
+    (
+      addonServer.addon(addon.id).search({
+        appID: libraryInfo.appID,
+        storefront: libraryInfo.storefront,
+        for: 'task',
+      }) as Promise<SearchResult[]>
+    )
+      .then((tasks) => {
+        logger.sync.info('tasks', tasks);
+        searchingAddons[addon.id] = tasks;
+      })
+      .catch((ex) => {
+        logger.sync.error(ex);
+        searchingAddons[addon.id] = [];
+      });
+  }
+  await Promise.allSettled(Object.values(searchingAddons).map((task) => task));
+});
 
-  function handleRunTask(task: SearchResult, addonID: string) {
-    console.log('Running task: ' + task.name);
-    const addon = addonsMap.get(addonID);
+function handleRunTask(task: SearchResult, addonID: string) {
+  logger.sync.info('Running task: ' + task.name);
+  const addon = addonsMap.get(addonID);
+  runDetached(
     runTask(
       {
         ...task,
@@ -395,8 +444,10 @@
       },
       libraryInfo.cwd,
       libraryInfo
-    );
-  }
+    ).pipe(Effect.asVoid),
+    'Failed to run addon task'
+  );
+}
 </script>
 
 {#if openedGameConfiguration}
@@ -663,32 +714,7 @@
               class="flex flex-1 items-center justify-center gap-2 rounded-lg border-none bg-accent-light px-4 py-2 font-archivo font-semibold text-accent-dark transition-colors duration-200 hover:bg-accent-light/80 disabled:cursor-not-allowed disabled:bg-disabled/50"
               onclick={async (event) => {
                 const button = event.currentTarget as HTMLButtonElement;
-                try {
-                  button.disabled = true;
-
-                  // Get the old Steam app ID from requiredReadds if available
-                  const requiredReadd = appUpdates.requiredReadds.find(
-                    (r) => r.appID === libraryInfo.appID
-                  );
-                  const oldSteamAppId =
-                    requiredReadd?.steamAppId && requiredReadd.steamAppId !== 0
-                      ? requiredReadd.steamAppId
-                      : undefined;
-
-                  await window.electronAPI.app.addToSteam(
-                    libraryInfo.appID,
-                    oldSteamAppId
-                  );
-
-                  // Only remove from requiredReadds on success
-                  appUpdates.requiredReadds = appUpdates.requiredReadds.filter(
-                    (r) => r.appID !== libraryInfo.appID
-                  );
-                } catch (error) {
-                  console.error(error);
-                  // Re-enable button on error
-                  button.disabled = false;
-                }
+                await addRequiredReaddToSteam(button);
               }}
             >
               <svg

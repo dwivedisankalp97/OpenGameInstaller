@@ -1,45 +1,48 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
-  import ChangelogModal from '@/frontend/components/modal/ChangelogModal.svelte';
-  import type { Changelog } from '@/frontend/lib/changelog/types';
-  import { getChangelogByVersion } from '@/frontend/lib/changelog/changelogs';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { onDestroy, onMount } from 'svelte';
+import ChangelogModal from '@/frontend/components/modal/ChangelogModal.svelte';
+import { getChangelogByVersion } from '@/frontend/lib/changelog/changelogs';
+import type { Changelog } from '@/frontend/lib/changelog/types';
 
-  let showChangelog = $state(false);
-  let currentChangelog = $state<Changelog | undefined>(undefined);
+const logger = createLogger(LOGGER_PREFIXES.frontend);
 
-  function handleShowChangelog(event: Event) {
-    if (!(event instanceof CustomEvent)) return;
+let showChangelog = $state(false);
+let currentChangelog = $state<Changelog | undefined>(undefined);
 
-    const { version } = event.detail as { version: string };
+function handleShowChangelog(event: Event) {
+  if (!(event instanceof CustomEvent)) return;
 
-    if (!version) {
-      console.warn('app:show-changelog event received without version');
-      return;
-    }
+  const { version } = event.detail as { version: string };
 
-    const changelog = getChangelogByVersion(version);
-
-    if (!changelog) {
-      console.warn(`No changelog found for version: ${version}`);
-      return;
-    }
-
-    currentChangelog = changelog;
-    showChangelog = true;
+  if (!version) {
+    logger.sync.warn('app:show-changelog event received without version');
+    return;
   }
 
-  function handleClose() {
-    showChangelog = false;
-    currentChangelog = undefined;
+  const changelog = getChangelogByVersion(version);
+
+  if (!changelog) {
+    logger.sync.warn(`No changelog found for version: ${version}`);
+    return;
   }
 
-  onMount(() => {
-    document.addEventListener('app:show-changelog', handleShowChangelog);
-  });
+  currentChangelog = changelog;
+  showChangelog = true;
+}
 
-  onDestroy(() => {
-    document.removeEventListener('app:show-changelog', handleShowChangelog);
-  });
+function handleClose() {
+  showChangelog = false;
+  currentChangelog = undefined;
+}
+
+onMount(() => {
+  document.addEventListener('app:show-changelog', handleShowChangelog);
+});
+
+onDestroy(() => {
+  document.removeEventListener('app:show-changelog', handleShowChangelog);
+});
 </script>
 
 {#if currentChangelog}

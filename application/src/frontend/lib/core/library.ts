@@ -1,4 +1,9 @@
 import type { LibraryInfo } from '@ogi-sdk/connect';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { electronRpc } from '@/frontend/lib/electron-rpc';
+
+const logger = createLogger(LOGGER_PREFIXES.frontend);
 
 /**
  * Loads all apps and orders them according to the apps.json file if it exists.
@@ -7,7 +12,7 @@ import type { LibraryInfo } from '@ogi-sdk/connect';
  * @returns A promise that resolves to an ordered array of LibraryInfo
  */
 export async function getAllApps(): Promise<LibraryInfo[]> {
-  const apps = await window.electronAPI.app.getAllApps();
+  const apps = await runFrontendEffect(electronRpc.app.getAllApps());
 
   if (window.electronAPI.fs.exists('./internals/apps.json')) {
     const appsOrdered: number[] = JSON.parse(
@@ -28,7 +33,7 @@ export async function getAllApps(): Promise<LibraryInfo[]> {
     // Add any apps that aren't in the ordered list
     apps.forEach((app) => {
       if (!library.find((libApp) => libApp.appID === app.appID)) {
-        console.log('Adding app to library: ' + app.name);
+        logger.sync.info('Adding app to library: ' + app.name);
         library.push(app);
       }
     });

@@ -1,16 +1,19 @@
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import type { ConfigurationFile } from './ConfigurationBuilder';
 import {
-  ConfigurationBuilder,
-  BooleanOption,
-  ConfigurationOption,
-  NumberOption,
-  StringOption,
   ActionOption,
+  BooleanOption,
+  ConfigurationBuilder,
+  ConfigurationOption,
+  isActionOption,
   isBooleanOption,
   isNumberOption,
   isStringOption,
-  isActionOption,
+  NumberOption,
+  StringOption,
 } from './ConfigurationBuilder';
-import type { ConfigurationFile } from './ConfigurationBuilder';
+
+const logger = createLogger(LOGGER_PREFIXES.addon);
 
 interface DefiniteConfig {
   [key: string]: string | number | boolean;
@@ -42,7 +45,7 @@ export class Configuration {
         (this.definiteConfig[key] === null ||
           this.definiteConfig[key] === undefined)
       ) {
-        console.warn(
+        logger.sync.warn(
           'Option ' +
             key +
             ' is not defined. Using default value Value: ' +
@@ -74,7 +77,7 @@ export class Configuration {
       if (this.storedConfigTemplate[key] === undefined) {
         // remove the key from the definite config
         delete this.definiteConfig[key];
-        console.warn(
+        logger.sync.warn(
           'Option ' +
             key +
             ' is not defined in the configuration template. Removing from config.'
@@ -129,18 +132,20 @@ export class Configuration {
   }
 }
 
+export type {
+  ConfigurationFile,
+  ConfigurationOptionWire,
+} from '@ogi-sdk/connect';
+export type { DefiniteConfig };
 export {
-  ConfigurationBuilder,
-  BooleanOption,
-  ConfigurationOption,
-  NumberOption,
-  StringOption,
   ActionOption,
+  BooleanOption,
+  ConfigurationBuilder,
+  ConfigurationOption,
+  isActionOption,
   isBooleanOption,
   isNumberOption,
   isStringOption,
-  isActionOption,
+  NumberOption,
+  StringOption,
 };
-
-export type { ConfigurationFile, ConfigurationOptionWire } from '@ogi-sdk/connect';
-export type { DefiniteConfig };

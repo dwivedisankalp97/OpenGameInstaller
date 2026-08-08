@@ -1,13 +1,15 @@
-import { EventResponseSocket, type WebSocketLike } from '@ogi-sdk/connect';
 import type {
-  AddonServerToClientEventArgs,
-  OGIAddonConfiguration,
-  OGIAddonSDKEventListener,
   AddonClientToServerWebsocketMessage,
+  AddonServerToClientEventArgs,
   AddonServerToClientWebsocketMessage,
   ConfigurationFile,
+  OGIAddonConfiguration,
+  OGIAddonSDKEventListener,
 } from '@ogi-sdk/connect';
-import type { AddonConfig, AddonServer } from '../server';
+import { EventResponseSocket, type WebSocketLike } from '@ogi-sdk/connect';
+import type { NetworkError, ValidationError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Deferred, Effect } from 'effect';
 import {
   buildEventMessage,
   eventAliases,
@@ -15,85 +17,124 @@ import {
 } from '../_generated/event-proxy';
 import { createClientMessageHandlers } from '../handlers/client-message-handlers';
 import type { ClientMessageHandlers } from '../handlers/types';
+import type { AddonConfig, AddonServer } from '../server';
 import { bindWebSocketLifecycle } from './websocket-lifecycle';
 
+const logger = createLogger(LOGGER_PREFIXES.addonServer);
+
+export type AddonConnectionError = NetworkError | ValidationError;
+
+/** Effect-based connection to one addon process. */
 export class AddonConnection {
   public addonInfo: OGIAddonConfiguration | undefined;
-  public ws: WebSocketLike;
   public configTemplate: ConfigurationFile | undefined;
   public filePath: string | undefined;
   public addonLink: string | undefined;
   public eventsAvailable: OGIAddonSDKEventListener[] = [];
   public readonly events: SendEventProxy;
-  private transport: EventResponseSocket<
-    AddonClientToServerWebsocketMessage,
-    AddonServerToClientWebsocketMessage
-  >;
-  private config: AddonConfig;
-  private server: AddonServer;
-  private clientEventHandlers: ClientMessageHandlers;
 
-  constructor(
+  private constructor(
+    public readonly ws: WebSocketLike,
+    private readonly config: AddonConfig,
+    private readonly server: AddonServer,
+    private readonly transport: EventResponseSocket<
+      AddonClientToServerWebsocketMessage,
+      AddonServerToClientWebsocketMessage
+    >,
+    private readonly clientEventHandlers: ClientMessageHandlers
+  ) {
+    this.events = this.createSendEventProxy(true);
+  }
+
+  public static make(
     ws: WebSocketLike,
     config: AddonConfig,
     server: AddonServer
-  ) {
-    this.ws = ws;
-    this.config = config;
-    this.server = server;
-    this.events = this.createSendEventProxy(true);
-    this.transport = new EventResponseSocket(this.ws, {
-      onInvalidMessage: () => {
-        console.error('Failed to parse websocket message');
-        this.ws.close(1008, 'Invalid JSON message');
-      },
+  ): Effect.Effect<AddonConnection, NetworkError> {
+    return Effect.gen(function* () {
+      const transport = yield* EventResponseSocket.make<
+        AddonClientToServerWebsocketMessage,
+        AddonServerToClientWebsocketMessage
+      >(ws, {
+        onInvalidMessage: () =>
+          Effect.gen(function* () {
+            yield* logger.error('Failed to parse websocket message');
+            ws.close(1008, 'Invalid JSON message');
+          }),
+      });
+      return new AddonConnection(
+        ws,
+        config,
+        server,
+        transport,
+        createClientMessageHandlers()
+      );
     });
-    this.clientEventHandlers = createClientMessageHandlers();
   }
 
-  public configure(config: ConfigurationFile): void {
-    this.events.noResponse.configUpdate(config);
+  public configure(
+    config: ConfigurationFile
+  ): Effect.Effect<void, AddonConnectionError> {
+    return this.events.noResponse.configUpdate(config).pipe(Effect.asVoid);
   }
 
-  public async setupWebsocket(): Promise<boolean> {
-    return new Promise((resolve, _) => {
-      const authenticationTimeout = setTimeout(() => {
-        this.ws.close(1008, 'Authentication timeout');
-        console.error('Client kicked due to authentication timeout');
-        resolve(false);
-      }, 1000);
+  public setupWebsocket(): Effect.Effect<boolean, NetworkError> {
+    return Effect.gen(this, function* () {
+      const authentication = yield* Deferred.make<boolean>();
 
-      Object.entries(this.clientEventHandlers).forEach(([event, handler]) => {
-        this.transport.on(
+      for (const [event, handler] of Object.entries(this.clientEventHandlers)) {
+        if (!handler) continue;
+        yield* this.transport.on(
           event as AddonClientToServerWebsocketMessage['event'],
-          async (data) => {
-            await handler(
+          (message) =>
+            handler(
               {
                 connection: this,
                 config: this.config,
                 server: this.server,
-                authenticationTimeout,
-                resolveAuthentication: resolve,
+                resolveAuthentication: (authenticated) =>
+                  Deferred.succeed(authentication, authenticated).pipe(
+                    Effect.asVoid
+                  ),
               },
-              data as AddonClientToServerWebsocketMessage
-            );
-          }
+              message as AddonClientToServerWebsocketMessage
+            )
         );
-      });
+      }
 
-      bindWebSocketLifecycle(this.ws, {
-        onClose: () =>
-          this.transport.rejectPendingResponses('Websocket closed'),
-        onError: () =>
-          this.transport.rejectPendingResponses('Websocket error'),
-      });
+      const unbindLifecycle = yield* bindWebSocketLifecycle(
+        this.ws,
+        (effect) => this.transport.run(effect),
+        {
+          onClose: () =>
+            this.transport.shutdown('Websocket closed').pipe(Effect.ignore),
+          onError: () =>
+            this.transport.shutdown('Websocket error').pipe(Effect.ignore),
+        }
+      );
+      yield* this.transport.addFinalizer(Effect.sync(unbindLifecycle));
+
+      return yield* Deferred.await(authentication).pipe(
+        Effect.timeoutOption('1 second'),
+        Effect.flatMap((result) =>
+          result._tag === 'Some'
+            ? Effect.succeed(result.value)
+            : Effect.gen(this, function* () {
+                this.ws.close(1008, 'Authentication timeout');
+                yield* logger.error(
+                  'Client kicked due to authentication timeout'
+                );
+                return false;
+              })
+        )
+      );
     });
   }
 
   public sendEventMessage(
     message: AddonServerToClientWebsocketMessage,
-    expectResponse: boolean = true
-  ): Promise<AddonClientToServerWebsocketMessage> {
+    expectResponse = true
+  ): Effect.Effect<AddonClientToServerWebsocketMessage, AddonConnectionError> {
     return this.transport.send(message, { expectResponse });
   }
 
@@ -102,25 +143,18 @@ export class AddonConnection {
       {},
       {
         get: (_, property) => {
-          if (property === 'noResponse') {
+          if (property === 'noResponse')
             return this.createSendEventProxy(false);
-          }
-
-          if (typeof property !== 'string') {
-            return undefined;
-          }
+          if (typeof property !== 'string') return undefined;
 
           const event = eventAliases[property];
-          if (!event) {
-            return undefined;
-          }
+          if (!event) return undefined;
 
-          return (...args: AddonServerToClientEventArgs[typeof event]) => {
-            return this.sendEventMessage(
+          return (...args: AddonServerToClientEventArgs[typeof event]) =>
+            this.sendEventMessage(
               buildEventMessage(event, args),
               event === 'response' ? false : defaultExpectResponse
             );
-          };
         },
       }
     ) as SendEventProxy;

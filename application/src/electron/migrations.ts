@@ -1,13 +1,18 @@
-import * as fs from 'fs/promises';
+import { FileSystemError, formatError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { exec, spawn } from 'child_process';
+import { Effect } from 'effect';
 import * as fsSync from 'fs';
+import * as fs from 'fs/promises';
 import { join } from 'path';
-import { __dirname } from '@/electron/manager/manager.paths.js';
 import semver from 'semver';
-import { sendNotification, VERSION } from '@/electron/main.js';
-import { sendIPCMessage } from '@/electron/main.js';
-import { exec } from 'child_process';
-import { spawn } from 'child_process';
 import { addToDesktop } from '@/electron/handlers/handler.app.js';
+import { normalizeAddonLink } from '@/electron/lib/addon-links.js';
+import { migrateLegacySteamGridDbKey } from '@/electron/lib/steam-grid-db.js';
+import { sendIPCMessage, sendNotification, VERSION } from '@/electron/main.js';
+import { __dirname } from '@/electron/manager/manager.paths.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
 
 let migrations: {
   [key: string]: {
@@ -15,7 +20,7 @@ let migrations: {
     to: string;
     description: string;
     platform: 'linux' | 'win32' | 'all';
-    run: () => Promise<void>;
+    run: () => Promise<void> | Effect.Effect<void, unknown>;
   };
 } = {
   'add-theme-to-general': {
@@ -93,7 +98,7 @@ let migrations: {
           addon.includes('Nat3z/steam-integration')
         ) !== undefined;
       if (!hasSteamAddon) {
-        console.log(
+        logger.sync.info(
           'user does not have steam-integration in config. no need to repair.'
         );
         return;
@@ -107,11 +112,11 @@ let migrations: {
         'installation.log'
       );
       if (fsSync.existsSync(addonPath)) {
-        console.log('already installed, no need to repair.');
+        logger.sync.info('already installed, no need to repair.');
         return;
       }
 
-      console.log('repairing steam-integration through installation...');
+      logger.sync.info('repairing steam-integration through installation...');
       await sendIPCMessage('migration:event', 'install-steam-addon');
     },
   },
@@ -126,17 +131,17 @@ let migrations: {
       const flatpakInstalled = await new Promise<boolean>((resolve) => {
         exec('flatpak --version', (err, stdout) => {
           if (err) {
-            console.log('[migration] flatpak not installed');
+            logger.sync.info('[migration] flatpak not installed');
             resolve(false);
           } else {
-            console.log('[migration] flatpak version:', stdout.trim());
+            logger.sync.info('[migration] flatpak version:', stdout.trim());
             resolve(true);
           }
         });
       });
 
       if (!flatpakInstalled) {
-        console.log(
+        logger.sync.info(
           '[migration] flatpak not available, skipping wine installation'
         );
         return;
@@ -146,22 +151,22 @@ let migrations: {
       const wineInstalled = await new Promise<boolean>((resolve) => {
         exec('flatpak run org.winehq.Wine --help', (err) => {
           if (err) {
-            console.log('[migration] wine not installed via flatpak');
+            logger.sync.info('[migration] wine not installed via flatpak');
             resolve(false);
           } else {
-            console.log('[migration] wine already installed via flatpak');
+            logger.sync.info('[migration] wine already installed via flatpak');
             resolve(true);
           }
         });
       });
 
       if (wineInstalled) {
-        console.log('[migration] wine already installed, skipping');
+        logger.sync.info('[migration] wine already installed, skipping');
         return;
       }
 
       // Install wine through flatpak
-      console.log('[migration] installing wine via flatpak...');
+      logger.sync.info('[migration] installing wine via flatpak...');
       const result = await new Promise<boolean>((resolve) => {
         sendNotification({
           message: 'Installing wine via flatpak...',
@@ -187,7 +192,7 @@ let migrations: {
           childProcess.stdout.on('data', (data: Buffer) => {
             const dataStr = data.toString();
             stdout += dataStr;
-            console.log('[migration] wine install stdout:', dataStr);
+            logger.sync.info('[migration] wine install stdout:', dataStr);
           });
         }
 
@@ -195,32 +200,32 @@ let migrations: {
           childProcess.stderr.on('data', (data: Buffer) => {
             const dataStr = data.toString();
             stderr += dataStr;
-            console.log('[migration] wine install stderr:', dataStr);
+            logger.sync.info('[migration] wine install stderr:', dataStr);
           });
         }
 
         childProcess.on('close', (code: number) => {
-          console.log(
+          logger.sync.info(
             '[migration] wine install process exited with code:',
             code
           );
           if (code !== 0) {
-            console.log('[migration] wine installation failed');
+            logger.sync.info('[migration] wine installation failed');
             resolve(false);
             return;
           }
-          console.log('[migration] wine installation successful');
+          logger.sync.info('[migration] wine installation successful');
           resolve(true);
         });
 
         childProcess.on('error', (err: Error) => {
-          console.log('[migration] wine install error:', err);
+          logger.sync.info('[migration] wine install error:', err);
           resolve(false);
         });
       });
 
       if (!result) {
-        console.log('[migration] failed to install wine through flatpak');
+        logger.sync.info('[migration] failed to install wine through flatpak');
         return;
       }
 
@@ -228,19 +233,21 @@ let migrations: {
       const wineVerification = await new Promise<boolean>((resolve) => {
         exec('flatpak run org.winehq.Wine --help', (err) => {
           if (err) {
-            console.log('[migration] wine verification failed');
+            logger.sync.info('[migration] wine verification failed');
             resolve(false);
           } else {
-            console.log('[migration] wine verification successful');
+            logger.sync.info('[migration] wine verification successful');
             resolve(true);
           }
         });
       });
 
       if (!wineVerification) {
-        console.log('[migration] wine installation verification failed');
+        logger.sync.info('[migration] wine installation verification failed');
       } else {
-        console.log('[migration] wine installation completed successfully');
+        logger.sync.info(
+          '[migration] wine installation completed successfully'
+        );
       }
     },
   },
@@ -258,14 +265,66 @@ let migrations: {
     to: '2.5.0',
     description: 'Adds a desktop shortcut for OpenGameInstaller',
     platform: 'linux',
+    run: () =>
+      addToDesktop().pipe(
+        Effect.tap(() =>
+          Effect.sync(() =>
+            sendNotification({
+              message:
+                'Desktop shortcut created successfully. You can now find OpenGameInstaller in your Desktop.',
+              id: Math.random().toString(36).substring(7),
+              type: 'success',
+            })
+          )
+        )
+      ),
+  },
+  'migrate-addon-source-associations': {
+    from: '0.0.0',
+    to: '4.1.0',
+    description:
+      'Migrates legacy bare addon repository URLs to explicit marketplace or git associations.',
+    platform: 'all',
     run: async () => {
-      await addToDesktop();
-      sendNotification({
-        message:
-          'Desktop shortcut created successfully. You can now find OpenGameInstaller in your Desktop.',
-        id: Math.random().toString(36).substring(7),
-        type: 'success',
-      });
+      const configPath = join(__dirname, 'config/option/general.json');
+      if (!fsSync.existsSync(configPath)) return;
+
+      const generalConfig = await fs.readFile(configPath, 'utf-8');
+      const generalConfigObj = JSON.parse(generalConfig) as {
+        addons?: unknown;
+      };
+      if (!Array.isArray(generalConfigObj.addons)) return;
+
+      const originalAddons = generalConfigObj.addons;
+      const migratedAddons = originalAddons
+        .filter((addon): addon is string => typeof addon === 'string')
+        .map((addon) => normalizeAddonLink(addon));
+
+      const changed =
+        migratedAddons.length !== originalAddons.length ||
+        migratedAddons.some((addon, index) => addon !== originalAddons[index]);
+
+      if (!changed) {
+        logger.sync.info(
+          '[migration] addon source associations already migrated'
+        );
+        return;
+      }
+
+      generalConfigObj.addons = [...new Set(migratedAddons)];
+      await fs.writeFile(configPath, JSON.stringify(generalConfigObj));
+      logger.sync.info('[migration] migrated addon source associations');
+    },
+  },
+  'migrate-steamtinkerlaunch-steamgriddb-key': {
+    from: '0.0.0',
+    to: '4.1.0',
+    description:
+      'Migrates the SteamGridDB API key from the legacy SteamTinkerLaunch configuration.',
+    platform: 'linux',
+    run: async () => {
+      const status = migrateLegacySteamGridDbKey();
+      logger.sync.info(`[migration] SteamGridDB key: ${status}`);
     },
   },
   'migrate-update-state-format': {
@@ -279,7 +338,7 @@ let migrations: {
 
       // Skip if file doesn't exist
       if (!fsSync.existsSync(updateStatePath)) {
-        console.log(
+        logger.sync.info(
           '[migration] update-state.json does not exist, skipping migration'
         );
         return;
@@ -298,7 +357,7 @@ let migrations: {
           'appID' in parsed.requiredReadds[0] &&
           'steamAppId' in parsed.requiredReadds[0]
         ) {
-          console.log(
+          logger.sync.info(
             '[migration] update-state.json already in new format, skipping migration'
           );
           return;
@@ -311,26 +370,24 @@ let migrations: {
           );
 
           if (hasOldFormat) {
-            console.log(
+            logger.sync.info(
               '[migration] Converting update-state.json from old format to new format'
             );
 
             // Convert: keep new format entries, remove old format entries
             const convertedRequiredReadds = parsed.requiredReadds
-              .filter((v: unknown) => {
-                // Keep new format entries (objects with appID and steamAppId)
-                if (
-                  typeof v === 'object' &&
-                  v !== null &&
-                  typeof (v as any).appID === 'number' &&
-                  typeof (v as any).steamAppId === 'number'
-                ) {
-                  return true;
+              .filter(
+                (v: unknown): v is { appID: number; steamAppId: number } => {
+                  return (
+                    typeof v === 'object' &&
+                    v !== null &&
+                    typeof (v as Record<string, unknown>).appID === 'number' &&
+                    typeof (v as Record<string, unknown>).steamAppId ===
+                      'number'
+                  );
                 }
-                // Remove old format entries (plain numbers)
-                return false;
-              })
-              .map((v: any) => ({
+              )
+              .map((v: { appID: number; steamAppId: number }) => ({
                 appID: v.appID,
                 steamAppId: v.steamAppId,
               }));
@@ -338,7 +395,7 @@ let migrations: {
             const oldCount =
               parsed.requiredReadds.length - convertedRequiredReadds.length;
             if (oldCount > 0) {
-              console.log(
+              logger.sync.info(
                 `[migration] Removed ${oldCount} old format entries (steamAppId unknown)`
               );
             }
@@ -351,19 +408,24 @@ let migrations: {
               updateStatePath,
               JSON.stringify(migratedData, null, 2)
             );
-            console.log('[migration] Successfully migrated update-state.json');
+            logger.sync.info(
+              '[migration] Successfully migrated update-state.json'
+            );
           } else {
-            console.log(
+            logger.sync.info(
               '[migration] update-state.json already in new format, skipping migration'
             );
           }
         } else {
-          console.log(
+          logger.sync.info(
             '[migration] update-state.json format is unrecognized, skipping migration'
           );
         }
       } catch (error) {
-        console.error('[migration] Error migrating update-state.json:', error);
+        logger.sync.error(
+          '[migration] Error migrating update-state.json:',
+          error
+        );
         // Don't throw - migration failures shouldn't break the app
       }
     },
@@ -374,44 +436,83 @@ let migrations: {
  *
  * Reads the last applied version from config/option/lastVersion.txt (defaults to "0.0.0"), skips running migrations if the installation marker config/option/installed.json is missing, executes each migration whose version range applies to the stored last version and whose platform matches the current process, and updates config/option/lastVersion.txt to the current VERSION when finished.
  */
-export async function execute() {
-  // check if the thing is even installed, if not, don't run any migrations because it was just installed
-  if (!fsSync.existsSync(join(__dirname, 'config/option/installed.json'))) {
-    // no need to run migrations, the person hasn't even launched anything.
-    await fs.writeFile(
-      join(__dirname, 'config/option/lastVersion.txt'),
-      VERSION
-    );
-    return;
-  }
+export function execute(): Effect.Effect<void, FileSystemError> {
+  return Effect.gen(function* () {
+    // check if the thing is even installed, if not, don't run any migrations because it was just installed
+    const configDir = join(__dirname, 'config/option');
+    if (!fsSync.existsSync(join(configDir, 'installed.json'))) {
+      // generate the folder path too
+      yield* Effect.tryPromise({
+        try: async () => {
+          await fs.mkdir(configDir, { recursive: true });
+          // no need to run migrations, the person hasn't even launched anything.
+          await fs.writeFile(
+            join(configDir, 'lastVersion.txt'),
+            VERSION,
+            'utf-8'
+          );
+        },
+        catch: (cause) =>
+          new FileSystemError({
+            message: `Failed to initialize migration state: ${formatError(cause)}`,
+            path: configDir,
+            cause,
+          }),
+      });
+      return;
+    }
 
-  let lastVersion: string = '0.0.0';
-  if (fsSync.existsSync(join(__dirname, 'config/option/lastVersion.txt'))) {
-    lastVersion = await fs.readFile(
-      join(__dirname, 'config/option/lastVersion.txt'),
-      'utf-8'
-    );
-  }
+    let lastVersion: string = '0.0.0';
+    const lastVersionPath = join(configDir, 'lastVersion.txt');
+    if (fsSync.existsSync(lastVersionPath)) {
+      lastVersion = yield* Effect.tryPromise({
+        try: () => fs.readFile(lastVersionPath, 'utf-8'),
+        catch: (cause) =>
+          new FileSystemError({
+            message: `Failed to read migration state: ${formatError(cause)}`,
+            path: lastVersionPath,
+            cause,
+          }),
+      });
+    }
 
-  console.log('[migration] local version:', lastVersion);
-  // enroll into certain migrations
-  for (const migration of Object.keys(migrations)) {
-    if (
-      semver.gte(lastVersion, migrations[migration].from) &&
-      semver.lt(lastVersion, migrations[migration].to) &&
-      (migrations[migration].platform === 'all' ||
-        migrations[migration].platform === process.platform)
-    ) {
-      console.log(
-        `[migration] ${migrations[migration].description}\n - from: ${migrations[migration].from}\n - to: ${migrations[migration].to}`
-      );
-      try {
-        await migrations[migration].run();
-        console.log(`[migration] completed`);
-      } catch (error) {
-        console.error(`[migration] failed: ${error}`);
+    logger.sync.info('[migration] local version:', lastVersion);
+    // enroll into certain migrations
+    for (const migration of Object.values(migrations)) {
+      if (
+        semver.gte(lastVersion, migration.from) &&
+        semver.lt(lastVersion, migration.to) &&
+        (migration.platform === 'all' ||
+          migration.platform === process.platform)
+      ) {
+        logger.sync.info(
+          `[migration] ${migration.description}\n - from: ${migration.from}\n - to: ${migration.to}`
+        );
+        const operation = migration.run();
+        yield* (
+          Effect.isEffect(operation)
+            ? operation
+            : Effect.tryPromise({
+                try: () => operation,
+                catch: (cause) => cause,
+              })
+        ).pipe(
+          Effect.tap(() => logger.info('[migration] completed')),
+          Effect.catchAll((error) =>
+            logger.error(`[migration] failed: ${error}`)
+          )
+        );
       }
     }
-  }
-  await fs.writeFile(join(__dirname, 'config/option/lastVersion.txt'), VERSION);
+
+    yield* Effect.tryPromise({
+      try: () => fs.writeFile(lastVersionPath, VERSION),
+      catch: (cause) =>
+        new FileSystemError({
+          message: `Failed to save migration state: ${formatError(cause)}`,
+          path: lastVersionPath,
+          cause,
+        }),
+    });
+  });
 }

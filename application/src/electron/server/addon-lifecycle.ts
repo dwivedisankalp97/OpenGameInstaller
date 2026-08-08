@@ -1,11 +1,16 @@
-import * as fs from 'fs/promises';
-import { readFileSync, writeFileSync } from 'fs';
-import { join } from 'path';
 import type { LibraryInfo, OGIAddonSDKEventListener } from '@ogi-sdk/connect';
+import { AddonError, FileSystemError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
+import { readFileSync, writeFileSync } from 'fs';
+import * as fs from 'fs/promises';
+import { join } from 'path';
 import { restartAddonServer } from '@/electron/handlers/handler.addon.js';
 import { isLocalAddonSource } from '@/electron/manager/manager.addon-paths.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
 import { addonServer } from '@/electron/server/addon-server.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
 
 export type DeleteInstalledAddonResult = {
   success: boolean;
@@ -24,97 +29,122 @@ export function isAddonEventAvailable(
   return client?.eventsAvailable?.includes(event) === true;
 }
 
-export async function deleteInstalledAddon(
+export function deleteInstalledAddon(
   addonID: string
-): Promise<DeleteInstalledAddonResult> {
-  const client = addonServer.getClient(addonID);
-  if (!client) {
-    return { success: false, message: 'Client not found' };
-  }
-  if (!client.addonInfo) {
-    return { success: false, message: 'Client has no addon info' };
-  }
-  if (!client.addonLink || isLocalAddonSource(client.addonLink)) {
-    return {
-      success: false,
-      message:
-        'Addon was not spawned by OpenGameInstaller or is a "local:..." addon.',
-    };
-  }
+): Effect.Effect<DeleteInstalledAddonResult, FileSystemError | AddonError> {
+  return Effect.gen(function* () {
+    const client = addonServer.getClient(addonID);
+    if (!client) {
+      return { success: false, message: 'Client not found' };
+    }
+    if (!client.addonInfo) {
+      return { success: false, message: 'Client has no addon info' };
+    }
+    if (!client.addonLink || client.addonLink.startsWith('local@')) {
+      return {
+        success: false,
+        message:
+          'Addon was not spawned by OpenGameInstaller or is a "local@..." addon.',
+      };
+    }
 
-  const generalConfigPath = join(__dirname, 'config/option/general.json');
-  const generalConfig = JSON.parse(
-    readFileSync(generalConfigPath, 'utf-8')
-  ) as { addons: string[] };
+    const generalConfigPath = join(__dirname, 'config/option/general.json');
+    yield* Effect.try({
+      try: () => {
+        const generalConfig = JSON.parse(
+          readFileSync(generalConfigPath, 'utf-8')
+        ) as { addons: string[] };
+        generalConfig.addons = generalConfig.addons.filter(
+          (addon) => addon !== client.addonLink
+        );
+        writeFileSync(
+          generalConfigPath,
+          JSON.stringify(generalConfig, null, 2)
+        );
+      },
+      catch: (cause) =>
+        new FileSystemError({
+          message: `Failed to update addon configuration: ${String(cause)}`,
+          path: generalConfigPath,
+          cause,
+        }),
+    });
 
-  generalConfig.addons = generalConfig.addons.filter(
-    (addon) => addon !== client.addonLink
-  );
+    yield* restartAddonServer();
+    yield* Effect.sleep('1 second');
 
-  writeFileSync(generalConfigPath, JSON.stringify(generalConfig, null, 2));
+    const removals = yield* Effect.tryPromise({
+      try: () =>
+        Promise.allSettled([
+          fs.rm(client.filePath!!, { recursive: true, force: true }),
+          fs.rm(join(__dirname, 'config', addonID), {
+            recursive: true,
+            force: true,
+          }),
+        ]),
+      catch: (cause) =>
+        new FileSystemError({
+          message: `Failed to remove addon ${addonID}: ${String(cause)}`,
+          path: client.filePath,
+          cause,
+        }),
+    });
 
-  await restartAddonServer();
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (removals[0].status === 'fulfilled') {
+      yield* logger.info('Addon removed from addons folder');
+    } else {
+      yield* logger.error(
+        'Failed to remove addon from addons folder',
+        removals[0].reason
+      );
+    }
 
-  const promises = await Promise.allSettled([
-    fs.rm(client.filePath!!, {
-      recursive: true,
-      force: true,
-    }),
-    fs.rm(join(__dirname, 'config', addonID), {
-      recursive: true,
-      force: true,
-    }),
-  ]);
+    if (removals[1].status === 'fulfilled') {
+      yield* logger.info('Addon removed from config folder');
+    } else {
+      yield* logger.error(
+        'Failed to remove addon from config folder',
+        removals[1].reason
+      );
+    }
 
-  if (promises[0].status === 'fulfilled') {
-    console.log('Addon removed from addons folder');
-  } else {
-    console.error('Failed to remove addon from addons folder');
-  }
-  if (promises[1].status === 'fulfilled') {
-    console.log('Addon removed from config folder');
-  } else {
-    console.error('Failed to remove addon from config folder');
-  }
-
-  if (promises[0].status === 'fulfilled') {
-    return { success: true };
-  }
-
-  return { success: false, message: 'Failed to remove addon' };
+    return removals[0].status === 'fulfilled'
+      ? { success: true }
+      : { success: false, message: 'Failed to remove addon' };
+  });
 }
 
-export async function runLaunchAppHooks(
+export function runLaunchAppHooks(
   libraryInfo: LibraryInfo,
   launchType: 'pre' | 'post'
-): Promise<RunLaunchAppHooksResult> {
+): Effect.Effect<RunLaunchAppHooksResult> {
   const clientsWithEvent = Array.from(
     addonServer.getConnections().values()
   ).filter((client) => isAddonEventAvailable(client, 'launch-app'));
 
   if (clientsWithEvent.length === 0) {
-    return { success: true };
+    return Effect.succeed({ success: true });
   }
 
-  try {
-    await Promise.all(
-      clientsWithEvent.map(async (client) => {
-        if (!isAddonEventAvailable(client, 'launch-app')) {
-          return;
-        }
-
-        await client.events.launchApp({
-          libraryInfo,
-          launchType,
-        });
-      })
+  return Effect.gen(function* () {
+    const results = yield* Effect.forEach(
+      clientsWithEvent,
+      (client) =>
+        client.events.launchApp({ libraryInfo, launchType }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new AddonError({
+                message: `Launch hook failed: ${String(cause)}`,
+                addonName: client.addonInfo?.name,
+              })
+          ),
+          Effect.either
+        ),
+      { concurrency: 'unbounded' }
     );
-    return { success: true };
-  } catch (error) {
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
+    const failure = results.find((result) => result._tag === 'Left');
+    return failure?._tag === 'Left'
+      ? { success: false, error: failure.left.message }
+      : { success: true };
+  });
 }

@@ -1,67 +1,111 @@
-// Utility function to safely serialize data and remove Proxy wrapping
-function safeSerialize<T>(data: T): T {
-  if (data === null || data === undefined) {
-    return data;
-  }
-  try {
-    // Use JSON.parse(JSON.stringify()) to deep clone and remove any Proxy wrapping
-    return JSON.parse(JSON.stringify(data));
-  } catch (error) {
-    console.warn('Failed to serialize task data, returning as-is:', error);
-    return data;
-  }
-}
+import { formatError, ValidationError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect, Fiber } from 'effect';
+
+const logger = createLogger(LOGGER_PREFIXES.addonServer);
+
+/** Safely serializes task data and removes Proxy wrappers. */
+const safeSerialize = <T>(data: T): Effect.Effect<T, ValidationError> =>
+  Effect.try({
+    try: () =>
+      data === null || data === undefined
+        ? data
+        : (JSON.parse(JSON.stringify(data)) as T),
+    catch: (cause) =>
+      new ValidationError({
+        message: `Failed to serialize deferred task data: ${String(cause)}`,
+      }),
+  });
 
 export class DeferrableTask<T> {
-  private task: () => Promise<any>;
-  public finished: boolean = false;
-
+  public finished = false;
   public data: T | null = null;
-  public id: string = Math.random().toString(36).substring(7);
-  public addonOwner = '';
+  public id = Math.random().toString(36).substring(7);
+  public readonly addonOwner: string;
   public logs: string[] = [];
   public progress = 0;
-  public failed: string | undefined = undefined;
-  constructor(task: () => Promise<T>, addonOwner: string) {
-    this.task = task;
+  public failed: string | undefined;
+
+  public constructor(
+    private readonly task: () => Effect.Effect<T, unknown>,
+    addonOwner: string
+  ) {
     this.addonOwner = addonOwner;
   }
 
-  public async run() {
-    try {
-      const result = await this.task();
-      this.finished = true;
-      // Serialize the data to ensure it can be sent over IPC
-      this.data = safeSerialize(result);
-      console.log('task finished', this.id);
-    } catch (error) {
-      this.failed = error instanceof Error ? error.message : String(error);
-      this.data = null;
-      this.finished = true;
-    }
+  public run(): Effect.Effect<void> {
+    return this.task().pipe(
+      Effect.flatMap((result) =>
+        safeSerialize(result).pipe(
+          Effect.catchAll((error) =>
+            logger.warn(error.message).pipe(Effect.as(result))
+          )
+        )
+      ),
+      Effect.tap((result) =>
+        Effect.gen(this, function* () {
+          this.data = result;
+          this.finished = true;
+          yield* logger.info('task finished', this.id);
+        })
+      ),
+      Effect.catchAll((error) =>
+        Effect.sync(() => {
+          this.failed = formatError(error);
+          this.data = null;
+          this.finished = true;
+        })
+      ),
+      Effect.asVoid
+    );
   }
 
-  // Method to get serialized data (additional safety)
-  public getSerializedData(): T | null {
+  public getSerializedData(): Effect.Effect<T | null, ValidationError> {
     return safeSerialize(this.data);
   }
 }
 
-// Singleton pattern to ensure DeferredTasks maintains state across imports
 export class DeferredTasksManager {
-  private tasks: Record<string, DeferrableTask<any>> = {};
+  private readonly tasks: Record<string, DeferrableTask<unknown>> = {};
+  private readonly fibers = new Map<string, Fiber.RuntimeFiber<void, never>>();
 
-  public constructor() {}
-
-  public getTasks(): Record<string, DeferrableTask<any>> {
+  public getTasks(): Record<string, DeferrableTask<unknown>> {
     return this.tasks;
   }
 
-  public addTask(task: DeferrableTask<any>) {
-    this.tasks[task.id] = task;
+  private addTask(task: DeferrableTask<unknown>): Effect.Effect<void> {
+    return Effect.sync(() => {
+      this.tasks[task.id] = task;
+    });
   }
 
-  public removeTask(id: string) {
-    delete this.tasks[id];
+  /** Starts a task and retains its fiber until removal or server shutdown. */
+  public startTask(task: DeferrableTask<unknown>): Effect.Effect<void> {
+    return Effect.gen(this, function* () {
+      yield* this.addTask(task);
+      const fiber = yield* Effect.forkDaemon(task.run());
+      this.fibers.set(task.id, fiber);
+      fiber.addObserver(() => this.fibers.delete(task.id));
+    });
+  }
+
+  public removeTask(id: string): Effect.Effect<void> {
+    return Effect.gen(this, function* () {
+      const fiber = this.fibers.get(id);
+      if (fiber) yield* Fiber.interrupt(fiber);
+      this.fibers.delete(id);
+      delete this.tasks[id];
+    });
+  }
+
+  public shutdown(): Effect.Effect<void> {
+    return Effect.gen(this, function* () {
+      yield* Effect.forEach(this.fibers.values(), Fiber.interrupt, {
+        concurrency: 'unbounded',
+        discard: true,
+      });
+      this.fibers.clear();
+      for (const id of Object.keys(this.tasks)) delete this.tasks[id];
+    });
   }
 }

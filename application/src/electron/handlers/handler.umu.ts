@@ -1,25 +1,52 @@
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { ipcProcedure, procedure, router } from '@/electron/rpc/router-core.js';
+
 /**
  * UMU (Unified Launcher for Windows Games on Linux) IPC handlers
  * Replaces the legacy Steam/flatpak wine system with UMU Launcher
  */
-import { ipcMain } from 'electron';
-import { spawn } from 'child_process';
+
+import type { LibraryInfo } from '@ogi-sdk/connect';
+import { formatError, PlatformError } from '@ogi-sdk/errors';
+import { type ChildProcess, type SpawnOptions, spawn } from 'child_process';
+import { Effect } from 'effect';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { LibraryInfo } from '@ogi-sdk/connect';
-import {
-  isLinux,
-  getHomeDir,
-} from '@/electron/handlers/helpers.app/platform.js';
+import { getSilentInstallFlags } from '@/electron/handlers/helpers.app/install-flags.js';
 import {
   loadLibraryInfo,
   saveLibraryInfo,
 } from '@/electron/handlers/helpers.app/library.js';
 import { generateNotificationId } from '@/electron/handlers/helpers.app/notifications.js';
-import { getSilentInstallFlags } from '@/electron/handlers/helpers.app/install-flags.js';
+import {
+  getCompatDataDir,
+  getHomeDir,
+  isLinux,
+} from '@/electron/handlers/helpers.app/platform.js';
+import {
+  getUmuLaunchEnvironment,
+  getUmuRedistributableEnvironment,
+} from '@/electron/handlers/helpers.app/umu-environment.js';
+import {
+  type LaunchArgumentToken,
+  parseLaunchArgumentTokens,
+  resolveLaunchCommandTokens,
+} from '@/electron/lib/launch-command.js';
+import { resolveSpawnInvocation } from '@/electron/lib/spawn-shell.js';
+import {
+  resolveLegacyPrefixSource,
+  stagedPrefixMigration as runStagedPrefixMigration,
+} from '@/electron/lib/umu-prefix-migration.js';
 import { sendNotification } from '@/electron/main.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
+import {
+  runElectronEffect,
+  runEffectBoundary as runUmuBoundary,
+} from '@/electron/runtime.js';
 import { downloadLatestUmu } from '@/electron/startup.js';
+import { ElectronRpc } from '@/lib/electron-rpc.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
 
 /**
  * Get the UMU prefix base directory
@@ -28,7 +55,10 @@ import { downloadLatestUmu } from '@/electron/startup.js';
 function getUmuPrefixBase(): string {
   const home = getHomeDir();
   if (!home) {
-    throw new Error('Cannot determine home directory for UMU prefix base');
+    throw new PlatformError({
+      message: 'Cannot determine home directory for UMU prefix base',
+      platform: process.platform,
+    });
   }
   return path.join(home, '.ogi-wine-prefixes');
 }
@@ -49,21 +79,7 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
-export function parseLaunchArgumentTokens(launchArguments?: string): string[] {
-  const launchArgs = launchArguments || '';
-  return (
-    launchArgs.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((arg) => {
-      const trimmed = arg.trim();
-      if (
-        (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-        (trimmed.startsWith("'") && trimmed.endsWith("'"))
-      ) {
-        return trimmed.slice(1, -1);
-      }
-      return trimmed;
-    }) ?? []
-  );
-}
+export { parseLaunchArgumentTokens } from '@/electron/lib/launch-command.js';
 
 function isKnownLaunchEnvAssignment(token: string): boolean {
   const separatorIndex = token.indexOf('=');
@@ -72,9 +88,14 @@ function isKnownLaunchEnvAssignment(token: string): boolean {
   return KNOWN_LAUNCH_ENV_VARS.has(key);
 }
 
-function stripLeadingLaunchEnvTokens(tokens: string[]): string[] {
+function stripLeadingLaunchEnvTokens(
+  tokens: LaunchArgumentToken[]
+): LaunchArgumentToken[] {
   let start = 0;
-  while (start < tokens.length && ENV_ASSIGNMENT_PATTERN.test(tokens[start])) {
+  while (
+    start < tokens.length &&
+    ENV_ASSIGNMENT_PATTERN.test(tokens[start].value)
+  ) {
     start++;
   }
   return tokens.slice(start);
@@ -96,11 +117,11 @@ function parseLeadingLaunchEnvFromArguments(
   const env: Record<string, string> = {};
   const tokens = parseLaunchArgumentTokens(launchArguments);
   for (const token of tokens) {
-    if (!ENV_ASSIGNMENT_PATTERN.test(token)) break;
-    const separatorIndex = token.indexOf('=');
+    if (!ENV_ASSIGNMENT_PATTERN.test(token.value)) break;
+    const separatorIndex = token.value.indexOf('=');
     if (separatorIndex <= 0) continue;
-    const key = token.slice(0, separatorIndex).trim();
-    const value = token.slice(separatorIndex + 1).trim();
+    const key = token.value.slice(0, separatorIndex).trim();
+    const value = token.value.slice(separatorIndex + 1).trim();
     if (!key) continue;
     env[key] = value;
   }
@@ -108,11 +129,11 @@ function parseLeadingLaunchEnvFromArguments(
 }
 
 export function parseLaunchArguments(launchArguments?: string): string[] {
-  return stripLeadingLaunchEnvTokens(
-    parseLaunchArgumentTokens(launchArguments)
-  ).filter(
-    (token) => token !== '%command%' && !isKnownLaunchEnvAssignment(token)
-  );
+  return stripLeadingLaunchEnvTokens(parseLaunchArgumentTokens(launchArguments))
+    .map((token) => token.value)
+    .filter(
+      (token) => token !== '%command%' && !isKnownLaunchEnvAssignment(token)
+    );
 }
 
 export function parseLaunchArgumentsAfterCommand(
@@ -120,38 +141,26 @@ export function parseLaunchArgumentsAfterCommand(
 ): string[] {
   const tokens = stripLeadingLaunchEnvTokens(
     parseLaunchArgumentTokens(launchArguments)
-  ).filter((token) => !isKnownLaunchEnvAssignment(token));
-  const commandIndex = tokens.indexOf('%command%');
+  ).filter((token) => !isKnownLaunchEnvAssignment(token.value));
+  const commandIndex = tokens.findIndex((token) => token.value === '%command%');
   if (commandIndex === -1) {
     return [];
   }
   return tokens
     .slice(commandIndex + 1)
+    .map((token) => token.value)
     .filter((token) => token !== '%command%');
 }
 
 export function resolveLaunchCommand(
   launchExecutable: string,
-  launchArguments?: string
-): { command: string; args: string[] } {
+  launchArguments?: string,
+  executableArgs: readonly string[] = []
+): ReturnType<typeof resolveLaunchCommandTokens> {
   const tokens = stripLeadingLaunchEnvTokens(
     parseLaunchArgumentTokens(launchArguments)
-  ).filter((token) => !isKnownLaunchEnvAssignment(token));
-  const commandIndex = tokens.indexOf('%command%');
-
-  if (commandIndex === -1) {
-    return {
-      command: launchExecutable,
-      args: tokens,
-    };
-  }
-
-  const resolvedTokens = tokens.map((token) =>
-    token === '%command%' ? launchExecutable : token
-  );
-  const [command = launchExecutable, ...args] = resolvedTokens;
-
-  return { command, args };
+  ).filter((token) => !isKnownLaunchEnvAssignment(token.value));
+  return resolveLaunchCommandTokens(launchExecutable, executableArgs, tokens);
 }
 
 function uniqueCaseInsensitive(values: string[]): string[] {
@@ -225,13 +234,15 @@ export function inferDllOverridesFromLaunchArguments(
 ): string[] {
   const tokens = parseLaunchArgumentTokens(launchArguments);
   const dllOverrideAssignment = tokens.find((token) =>
-    token.startsWith('WINEDLLOVERRIDES=')
+    token.value.startsWith('WINEDLLOVERRIDES=')
   );
   if (!dllOverrideAssignment) {
     return [];
   }
 
-  const rawValue = dllOverrideAssignment.slice('WINEDLLOVERRIDES='.length);
+  const rawValue = dllOverrideAssignment.value.slice(
+    'WINEDLLOVERRIDES='.length
+  );
   return parseDllOverridesValue(rawValue);
 }
 
@@ -301,14 +312,14 @@ function streamChildProcessOutput(
   child.stdout?.on('data', (chunk) => {
     const lines = chunk.toString().split(/\r?\n/).filter(Boolean);
     for (const line of lines) {
-      console.log(`${prefix} ${line}`);
+      logger.sync.info(`${prefix} ${line}`);
     }
   });
 
   child.stderr?.on('data', (chunk) => {
     const lines = chunk.toString().split(/\r?\n/).filter(Boolean);
     for (const line of lines) {
-      console.error(`${prefix} ${line}`);
+      logger.sync.error(`${prefix} ${line}`);
     }
   });
 }
@@ -326,11 +337,13 @@ export function buildUmuWrapperCommandTemplate(
   libraryInfo: LibraryInfo
 ): string {
   if (!libraryInfo.umu) {
-    throw new Error('No UMU configuration found');
+    throw new PlatformError({
+      message: 'No UMU configuration found',
+      platform: process.platform,
+    });
   }
 
-  const { umuId } = libraryInfo.umu;
-  const winePrefix = getUmuWinePrefix(umuId);
+  const winePrefix = getLibraryUmuWinePrefix(libraryInfo);
   const dllOverrides = getEffectiveDllOverrides(libraryInfo);
   const dllOverrideString = buildDllOverrides(dllOverrides);
   const parsedLaunchArgs = parseLaunchArguments(libraryInfo.launchArguments);
@@ -371,11 +384,11 @@ export async function installUmu(): Promise<{
     return { success: false, error: result.error ?? 'Unknown UMU error' };
   }
   if (result.updated) {
-    console.log(
+    logger.sync.info(
       `[umu] Updated UMU from ${result.currentVersion ?? 'none'} to ${result.latestVersion ?? 'latest'}`
     );
   } else {
-    console.log(
+    logger.sync.info(
       `[umu] UMU already up to date (${result.latestVersion ?? result.currentVersion ?? 'unknown'})`
     );
   }
@@ -404,6 +417,20 @@ export function convertUmuId(umuId: string): string {
 export function getUmuWinePrefix(gameId: string): string {
   const gameIdClean = convertUmuId(gameId).replace('umu-', '');
   return path.join(getUmuPrefixBase(), `umu-${gameIdClean}`);
+}
+
+export function getLibraryUmuWinePrefix(
+  libraryInfo: Pick<LibraryInfo, 'umu'>
+): string {
+  if (!libraryInfo.umu) {
+    throw new PlatformError({
+      message: 'No UMU configuration found',
+      platform: process.platform,
+    });
+  }
+  return (
+    libraryInfo.umu.winePrefixPath ?? getUmuWinePrefix(libraryInfo.umu.umuId)
+  );
 }
 
 /**
@@ -464,7 +491,7 @@ export async function launchWithUmu(
   // Ensure UMU is installed
   const umuInstalled = await isUmuInstalled();
   if (!umuInstalled) {
-    console.log('[umu] UMU not found, attempting auto-install...');
+    logger.sync.info('[umu] UMU not found, attempting auto-install...');
     const installResult = await installUmu();
     if (!installResult.success) {
       return {
@@ -479,22 +506,19 @@ export async function launchWithUmu(
   const { umuId, protonVersion, store } = libraryInfo.umu;
   const protonPath = normalizeProtonPathValue(protonVersion);
   const gameId = convertUmuId(umuId);
-  const winePrefix = getUmuWinePrefix(umuId);
+  const winePrefix = getLibraryUmuWinePrefix(libraryInfo);
   const launchEnv = getEffectiveLaunchEnv(libraryInfo);
   const dllOverrides = getEffectiveDllOverrides(libraryInfo);
   const dllOverrideStr = buildDllOverrides(dllOverrides);
 
   // Build environment variables
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    ...launchEnv,
-    GAMEID: gameId,
-    WINEPREFIX: winePrefix,
-  };
-
-  if (protonPath) {
-    env.PROTONPATH = protonPath;
-  }
+  const env = getUmuLaunchEnvironment({
+    launchEnvironment: launchEnv,
+    gameId,
+    winePrefix,
+    cwd: libraryInfo.cwd,
+    protonPath,
+  });
 
   if (store) {
     env.STORE = store;
@@ -506,7 +530,12 @@ export async function launchWithUmu(
   }
 
   const exePath = libraryInfo.launchExecutable;
-  const parsedLaunchArgs = parseLaunchArguments(libraryInfo.launchArguments);
+  const { command, args, tokens } = resolveLaunchCommand(
+    umuRunExecutable,
+    libraryInfo.launchArguments,
+    [exePath]
+  );
+  const spawnInvocation = resolveSpawnInvocation(command, args, tokens);
 
   // Log launch info without leaking full env (may contain secrets)
   const envSummary = {
@@ -514,7 +543,7 @@ export async function launchWithUmu(
     hasWINEPREFIX: 'WINEPREFIX' in env,
     hasPROTONPATH: 'PROTONPATH' in env,
   };
-  console.log('[umu] Launching game:', {
+  logger.sync.info('[umu] Launching game:', {
     name: libraryInfo.name,
     gameId,
     winePrefix,
@@ -525,12 +554,10 @@ export async function launchWithUmu(
   });
 
   return new Promise((resolve) => {
-    console.log("[umu] command i'm running: ", umuRunExecutable, [
-      exePath,
-      ...parsedLaunchArgs,
-    ]);
-    const child = spawn(umuRunExecutable, [exePath, ...parsedLaunchArgs], {
+    logger.sync.info("[umu] command i'm running: ", command, args);
+    const spawnOptions: SpawnOptions = {
       cwd: libraryInfo.cwd,
+      shell: spawnInvocation.shell,
       env: {
         ...env,
         PWD: libraryInfo.cwd,
@@ -538,30 +565,35 @@ export async function launchWithUmu(
       },
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    };
+    const child: ChildProcess = spawnInvocation.args
+      ? spawn(spawnInvocation.command, spawnInvocation.args, spawnOptions)
+      : spawn(spawnInvocation.command, spawnOptions);
     child.unref();
 
     child.stdout?.on('data', (data) => {
-      console.log(`[umu stdout] ${data}`);
+      logger.sync.info(`[umu stdout] ${data}`);
     });
 
     child.stderr?.on('data', (data) => {
-      console.error(`[umu stderr] ${data}`);
+      logger.sync.error(`[umu stderr] ${data}`);
     });
 
     const onExitCallback = options?.onExit;
 
     child.on('error', (error) => {
-      console.error('[umu] Failed to launch game:', error);
+      logger.sync.error('[umu] Failed to launch game:', error);
       resolve({ success: false, error: error.message });
     });
 
     child.on('exit', (code, signal) => {
       onExitCallback?.(code, signal ?? null);
       if (code === 0) {
-        console.log(`[umu] Game process exited normally with code ${code}`);
+        logger.sync.info(
+          `[umu] Game process exited normally with code ${code}`
+        );
       } else {
-        console.error(
+        logger.sync.error(
           `[umu] Game process exited abnormally, code: ${code}, signal: ${signal}`
         );
       }
@@ -608,7 +640,7 @@ export async function installRedistributablesWithUmu(
 
   // Check if this is a legacy game
   if (!libraryInfo.umu) {
-    console.log(
+    logger.sync.info(
       '[umu] No UMU configuration found, skipping UMU redistributables'
     );
     reportProgress?.({
@@ -624,7 +656,7 @@ export async function installRedistributablesWithUmu(
   }
 
   if (!libraryInfo.redistributables) {
-    console.log('[umu] No redistributables to install');
+    logger.sync.info('[umu] No redistributables to install');
     reportProgress?.({
       kind: 'done',
       total: 0,
@@ -659,14 +691,12 @@ export async function installRedistributablesWithUmu(
   const { umuId, protonVersion } = libraryInfo.umu || {};
   const protonPath = normalizeProtonPathValue(protonVersion);
   const gameId = umuId ? convertUmuId(umuId) : 'umu-default';
-  const winePrefix = umuId
-    ? getUmuWinePrefix(umuId)
-    : path.join(getUmuPrefixBase(), 'umu-default');
+  const winePrefix = getLibraryUmuWinePrefix(libraryInfo);
 
   const redistributables = libraryInfo.redistributables || [];
   const totalRedistributables = redistributables.length;
 
-  console.log(
+  logger.sync.info(
     `[umu] Installing ${redistributables.length} redistributables for ${libraryInfo.name}`
   );
 
@@ -704,16 +734,12 @@ export async function installRedistributablesWithUmu(
           resolve(result);
         };
 
-        const env: NodeJS.ProcessEnv = {
-          ...process.env,
-          GAMEID: gameId,
-          WINEPREFIX: winePrefix,
-          UMU_LOG: 'debug',
-        };
-
-        if (protonPath) {
-          env.PROTONPATH = protonPath;
-        }
+        const env = getUmuRedistributableEnvironment({
+          gameId,
+          winePrefix,
+          cwd: libraryInfo.cwd,
+          protonPath,
+        });
 
         let child: ReturnType<typeof spawn>;
 
@@ -723,10 +749,7 @@ export async function installRedistributablesWithUmu(
             umuRunExecutable,
             ['winetricks', '-q', '-f', redistributable.name],
             {
-              env: {
-                ...env,
-                PWD: libraryInfo.cwd,
-              },
+              env,
               stdio: ['ignore', 'pipe', 'pipe'],
             }
           );
@@ -736,7 +759,9 @@ export async function installRedistributablesWithUmu(
         ) {
           // Special case for .NET repair tool
           // This would need to be downloaded and run
-          console.log('[umu] .NET repair tool not yet implemented for UMU');
+          logger.sync.info(
+            '[umu] .NET repair tool not yet implemented for UMU'
+          );
           finalize(false);
           return;
         } else {
@@ -746,7 +771,7 @@ export async function installRedistributablesWithUmu(
             redistributable.path
           );
           if (!fs.existsSync(redistPath)) {
-            console.error('[umu] Redistributable not found:', redistPath);
+            logger.sync.error('[umu] Redistributable not found:', redistPath);
             finalize(false);
             return;
           }
@@ -758,10 +783,7 @@ export async function installRedistributablesWithUmu(
           const silentFlags = getSilentInstallFlags(redistFile);
 
           child = spawn(umuRunExecutable, [redistFile, ...silentFlags], {
-            env: {
-              ...env,
-              PWD: libraryInfo.cwd,
-            },
+            env,
             cwd: redistDir,
             stdio: ['ignore', 'pipe', 'pipe'],
           });
@@ -774,7 +796,7 @@ export async function installRedistributablesWithUmu(
           (code: number | null, signal: NodeJS.Signals | null) => {
             const success = code === 0 && signal == null && !!child.pid;
             if (!success && signal != null) {
-              console.error(
+              logger.sync.error(
                 `[umu] Redistributable process killed by signal: ${signal}`
               );
             }
@@ -783,7 +805,7 @@ export async function installRedistributablesWithUmu(
         );
 
         child.on('error', (error) => {
-          console.error('[umu] Redistributable error:', error);
+          logger.sync.error('[umu] Redistributable error:', error);
           finalize(false);
         });
       });
@@ -835,7 +857,10 @@ export async function installRedistributablesWithUmu(
     } catch (error) {
       anyFailed = true;
       failedCount++;
-      console.error(`[umu] Error installing ${redistributable.name}:`, error);
+      logger.sync.error(
+        `[umu] Error installing ${redistributable.name}:`,
+        error
+      );
       sendNotification({
         message: `Failed to install ${redistributable.name} for ${libraryInfo.name}`,
         id: generateNotificationId(),
@@ -891,404 +916,16 @@ export async function installRedistributablesWithUmu(
 
   return anyFailed ? 'failed' : 'success';
 }
-
-/**
- * Install redistributables for legacy games using UMU with Steam prefix
- * This creates the prefix at the Steam compatdata location using UMU
- */
-export async function installRedistributablesWithUmuForLegacy(
-  appID: number,
-  steamAppId: number,
-  reportProgress?: RedistributableProgressReporter
-): Promise<'success' | 'failed' | 'not-found'> {
-  if (!isLinux()) {
-    reportProgress?.({
-      kind: 'done',
-      total: 0,
-      completedCount: 0,
-      failedCount: 0,
-      overallProgress: 100,
-      result: 'failed',
-      error: 'UMU redistributables are only available on Linux',
-    });
-    return 'failed';
-  }
-
-  const libraryInfo = loadLibraryInfo(appID);
-  if (!libraryInfo) {
-    reportProgress?.({
-      kind: 'done',
-      total: 0,
-      completedCount: 0,
-      failedCount: 0,
-      overallProgress: 100,
-      result: 'not-found',
-      error: `Game not found for appID ${appID}`,
-    });
-    return 'not-found';
-  }
-
-  if (
-    !libraryInfo.redistributables ||
-    libraryInfo.redistributables.length === 0
-  ) {
-    console.log('[umu-legacy] No redistributables to install');
-    reportProgress?.({
-      kind: 'done',
-      total: 0,
-      completedCount: 0,
-      failedCount: 0,
-      overallProgress: 100,
-      result: 'success',
-    });
-    return 'success';
-  }
-
-  // Ensure UMU is installed
-  const umuInstalled = await isUmuInstalled();
-  if (!umuInstalled) {
-    console.log('[umu-legacy] UMU not found, attempting auto-install...');
-    const installResult = await installUmu();
-    if (!installResult.success) {
-      console.error(
-        '[umu-legacy] UMU auto-install failed:',
-        installResult.error
-      );
-      reportProgress?.({
-        kind: 'done',
-        total: libraryInfo.redistributables.length,
-        completedCount: 0,
-        failedCount: libraryInfo.redistributables.length,
-        overallProgress: 100,
-        result: 'failed',
-        error: installResult.error ?? 'Failed to install UMU',
-      });
-      return 'failed';
-    }
-  }
-
-  // Get the Steam compatdata prefix path
-  const homeDir = getHomeDir();
-  if (!homeDir) {
-    console.error('[umu-legacy] Cannot determine home directory');
-    reportProgress?.({
-      kind: 'done',
-      total: libraryInfo.redistributables.length,
-      completedCount: 0,
-      failedCount: libraryInfo.redistributables.length,
-      overallProgress: 100,
-      result: 'failed',
-      error: 'Cannot determine home directory',
-    });
-    return 'failed';
-  }
-
-  const winePrefix = path.join(
-    homeDir,
-    '.steam',
-    'steam',
-    'steamapps',
-    'compatdata',
-    steamAppId.toString()
-  );
-
-  // Create the prefix directory if it doesn't exist
-  if (!fs.existsSync(winePrefix)) {
-    console.log('[umu-legacy] Creating Steam prefix directory:', winePrefix);
-    fs.mkdirSync(winePrefix, { recursive: true });
-  }
-
-  // Use UMU to initialize the prefix first
-  console.log('[umu-legacy] Initializing prefix with UMU:', winePrefix);
-  sendNotification({
-    message: `Initializing Wine prefix for ${libraryInfo.name}`,
-    id: generateNotificationId(),
-    type: 'info',
-  });
-
-  const initSuccess = await new Promise<boolean>((resolve) => {
-    const initChild = spawn(
-      umuRunExecutable,
-      ['wine', 'cmd', '/c', 'echo', 'Prefix initialized'],
-      {
-        env: {
-          ...process.env,
-          UMU_LOG: 'debug',
-          GAMEID: `umu-${steamAppId}`,
-          WINEPREFIX: winePrefix,
-          PWD: libraryInfo.cwd,
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }
-    );
-    streamChildProcessOutput(initChild, '[umu-legacy prefix-init]');
-
-    const timeout = setTimeout(
-      () => {
-        if (initChild.pid) {
-          initChild.kill('SIGTERM');
-        }
-        resolve(false);
-      },
-      5 * 60 * 1000
-    ); // 5 minute timeout for prefix init
-
-    initChild.on('close', (code: number | null) => {
-      clearTimeout(timeout);
-      resolve(code === 0);
-    });
-
-    initChild.on('error', (error) => {
-      clearTimeout(timeout);
-      console.error('[umu-legacy] Prefix init error:', error);
-      resolve(false);
-    });
-  });
-
-  if (!initSuccess) {
-    console.error('[umu-legacy] Failed to initialize prefix');
-    reportProgress?.({
-      kind: 'done',
-      total: libraryInfo.redistributables.length,
-      completedCount: 0,
-      failedCount: libraryInfo.redistributables.length,
-      overallProgress: 100,
-      result: 'failed',
-      error: 'Failed to initialize Wine prefix with UMU',
-    });
-    return 'failed';
-  }
-
-  console.log('[umu-legacy] Prefix initialized successfully');
-
-  // Now install redistributables using UMU winetricks
-  const redistributables = libraryInfo.redistributables;
-  const totalRedistributables = redistributables.length;
-  let anyFailed = false;
-  let completedCount = 0;
-  let failedCount = 0;
-
-  for (const [index, redistributable] of redistributables.entries()) {
-    reportProgress?.({
-      kind: 'item',
-      total: totalRedistributables,
-      completedCount,
-      failedCount,
-      overallProgress:
-        totalRedistributables === 0
-          ? 100
-          : ((completedCount + failedCount) / totalRedistributables) * 100,
-      redistributableName: redistributable.name,
-      redistributablePath: redistributable.path,
-      index,
-      status: 'installing',
-    });
-
-    try {
-      sendNotification({
-        message: `Installing ${redistributable.name} for ${libraryInfo.name}`,
-        id: generateNotificationId(),
-        type: 'info',
-      });
-
-      console.log('[umu-legacy] Installing:', redistributable.name);
-
-      const success = await new Promise<boolean>((resolve) => {
-        let resolved = false;
-        const finalize = (result: boolean) => {
-          if (resolved) return;
-          resolved = true;
-          resolve(result);
-        };
-
-        let child: ReturnType<typeof spawn>;
-
-        if (redistributable.path === 'winetricks') {
-          // Use winetricks verb via UMU
-          child = spawn(
-            umuRunExecutable,
-            ['winetricks', '-q', '-f', redistributable.name],
-            {
-              env: {
-                ...process.env,
-                UMU_LOG: 'debug',
-                GAMEID: `umu-${steamAppId}`,
-                WINEPREFIX: winePrefix,
-                PWD: libraryInfo.cwd,
-              },
-              stdio: ['ignore', 'pipe', 'pipe'],
-            }
-          );
-        } else {
-          // Regular redistributable file - run with UMU (resolve relative to game cwd)
-          const redistPath = path.resolve(
-            libraryInfo.cwd,
-            redistributable.path
-          );
-          if (!fs.existsSync(redistPath)) {
-            console.error(
-              '[umu-legacy] Redistributable not found:',
-              redistPath
-            );
-            finalize(false);
-            return;
-          }
-
-          const redistDir = path.dirname(redistPath);
-          const redistFile = path.basename(redistPath);
-          const silentFlags = getSilentInstallFlags(redistFile);
-
-          child = spawn(umuRunExecutable, [redistFile, ...silentFlags], {
-            env: {
-              ...process.env,
-              UMU_LOG: 'debug',
-              GAMEID: `umu-${steamAppId}`,
-              WINEPREFIX: winePrefix,
-              PWD: libraryInfo.cwd,
-            },
-            cwd: redistDir,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          });
-        }
-
-        streamChildProcessOutput(
-          child,
-          `[umu-legacy redist:${redistributable.name}]`
-        );
-
-        child.on(
-          'close',
-          (code: number | null, signal: NodeJS.Signals | null) => {
-            const success = code === 0 && signal == null && !!child.pid;
-            if (!success && signal != null) {
-              console.error(`[umu-legacy] Process killed by signal: ${signal}`);
-            }
-            finalize(success);
-          }
-        );
-
-        child.on('error', (error) => {
-          console.error('[umu-legacy] Redistributable error:', error);
-          finalize(false);
-        });
-      });
-
-      if (success) {
-        completedCount++;
-        sendNotification({
-          message: `Installed ${redistributable.name} for ${libraryInfo.name}`,
-          id: generateNotificationId(),
-          type: 'success',
-        });
-        reportProgress?.({
-          kind: 'item',
-          total: totalRedistributables,
-          completedCount,
-          failedCount,
-          overallProgress:
-            totalRedistributables === 0
-              ? 100
-              : ((completedCount + failedCount) / totalRedistributables) * 100,
-          redistributableName: redistributable.name,
-          redistributablePath: redistributable.path,
-          index,
-          status: 'completed',
-        });
-      } else {
-        anyFailed = true;
-        failedCount++;
-        sendNotification({
-          message: `Failed to install ${redistributable.name} for ${libraryInfo.name}`,
-          id: generateNotificationId(),
-          type: 'error',
-        });
-        reportProgress?.({
-          kind: 'item',
-          total: totalRedistributables,
-          completedCount,
-          failedCount,
-          overallProgress:
-            totalRedistributables === 0
-              ? 100
-              : ((completedCount + failedCount) / totalRedistributables) * 100,
-          redistributableName: redistributable.name,
-          redistributablePath: redistributable.path,
-          index,
-          status: 'failed',
-        });
-      }
-    } catch (error) {
-      anyFailed = true;
-      failedCount++;
-      console.error(
-        `[umu-legacy] Error installing ${redistributable.name}:`,
-        error
-      );
-      sendNotification({
-        message: `Failed to install ${redistributable.name} for ${libraryInfo.name}`,
-        id: generateNotificationId(),
-        type: 'error',
-      });
-      reportProgress?.({
-        kind: 'item',
-        total: totalRedistributables,
-        completedCount,
-        failedCount,
-        overallProgress:
-          totalRedistributables === 0
-            ? 100
-            : ((completedCount + failedCount) / totalRedistributables) * 100,
-        redistributableName: redistributable.name,
-        redistributablePath: redistributable.path,
-        index,
-        status: 'failed',
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  // Clear redistributables from the library file
-  if (!anyFailed) {
-    const updatedInfo = loadLibraryInfo(appID);
-    if (updatedInfo) {
-      delete updatedInfo.redistributables;
-      saveLibraryInfo(appID, updatedInfo);
-    }
-  }
-
-  sendNotification({
-    message: anyFailed
-      ? `Finished installing dependencies for ${libraryInfo.name} (some failed)`
-      : `Finished installing dependencies for ${libraryInfo.name}`,
-    id: generateNotificationId(),
-    type: anyFailed ? 'warning' : 'success',
-  });
-
-  const unresolvedCount = Math.max(
-    0,
-    totalRedistributables - completedCount - failedCount
-  );
-  reportProgress?.({
-    kind: 'done',
-    total: totalRedistributables,
-    completedCount,
-    failedCount: anyFailed ? failedCount + unresolvedCount : failedCount,
-    overallProgress: 100,
-    result: anyFailed ? 'failed' : 'success',
-  });
-
-  return anyFailed ? 'failed' : 'success';
-}
-
 async function initializePrefixWithUmuRun(
   libraryInfo: LibraryInfo,
   umuId: string,
   winePrefix: string,
-  logPrefix: string
+  logPrefix: string,
+  signal?: AbortSignal
 ): Promise<{ success: boolean; error?: string }> {
   const umuInstalled = await isUmuInstalled();
   if (!umuInstalled) {
-    console.log(
+    logger.sync.info(
       '[umu] UMU not found during prefix init, attempting auto-install'
     );
     const installResult = await installUmu();
@@ -1300,6 +937,10 @@ async function initializePrefixWithUmuRun(
     }
   }
 
+  if (signal?.aborted) {
+    return { success: false, error: 'UMU prefix initialization was cancelled' };
+  }
+
   ensureUmuPrefixBase();
   if (!fs.existsSync(winePrefix)) {
     fs.mkdirSync(winePrefix, { recursive: true });
@@ -1309,14 +950,9 @@ async function initializePrefixWithUmuRun(
   const cwd = libraryInfo.cwd || process.cwd();
   const protonPath = normalizeProtonPathValue(libraryInfo.umu?.protonVersion);
 
-  await new Promise<boolean>((resolve) => {
+  const initialized = await new Promise<boolean>((resolve) => {
     let resolved = false;
-    const finalize = (result: boolean) => {
-      if (resolved) return;
-      resolved = true;
-      resolve(result);
-    };
-
+    let forceKillTimeout: ReturnType<typeof setTimeout> | undefined;
     const initChildEnv: NodeJS.ProcessEnv = {
       ...process.env,
       UMU_LOG: 'debug',
@@ -1335,66 +971,128 @@ async function initializePrefixWithUmuRun(
     });
     streamChildProcessOutput(initChild, logPrefix);
 
+    let timedOut = false;
+    const handleAbort = () => {
+      if (!initChild.pid) return;
+      initChild.kill('SIGTERM');
+      forceKillTimeout = setTimeout(() => {
+        if (initChild.exitCode === null && initChild.signalCode === null) {
+          initChild.kill('SIGKILL');
+        }
+      }, 5_000);
+    };
     const timeout = setTimeout(
       () => {
-        if (initChild.pid) {
-          initChild.kill('SIGTERM');
-        }
-        finalize(false);
+        timedOut = true;
+        handleAbort();
       },
       5 * 60 * 1000
     );
+    const finalize = (result: boolean) => {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(timeout);
+      if (forceKillTimeout) clearTimeout(forceKillTimeout);
+      signal?.removeEventListener('abort', handleAbort);
+      resolve(result);
+    };
+
+    signal?.addEventListener('abort', handleAbort, { once: true });
+    if (signal?.aborted) handleAbort();
 
     initChild.on(
       'close',
-      (code: number | null, signal: NodeJS.Signals | null) => {
-        clearTimeout(timeout);
-        finalize(code === 0 && signal == null);
+      (code: number | null, childSignal: NodeJS.Signals | null) => {
+        finalize(
+          code === 0 && childSignal == null && !signal?.aborted && !timedOut
+        );
       }
     );
 
     initChild.on('error', (error) => {
-      clearTimeout(timeout);
-      console.error('[umu] Prefix init error:', error);
+      logger.sync.error('[umu] Prefix init error:', error);
       finalize(false);
     });
   });
 
-  return { success: true };
+  return initialized
+    ? { success: true }
+    : { success: false, error: 'UMU could not initialize the Wine prefix' };
 }
 
-/**
- * Migrate an existing game from legacy mode to UMU
- * This copies the existing Steam prefix to the new UMU location
- */
+export const stagedPrefixMigration = (params: {
+  appID: number;
+  libraryInfo: LibraryInfo;
+  sourcePath?: string;
+  finalPath: string;
+  umuId: string;
+  commit?: (libraryInfo: LibraryInfo) => void;
+}): Effect.Effect<LibraryInfo, PlatformError> =>
+  runStagedPrefixMigration({
+    libraryInfo: params.libraryInfo,
+    sourcePath: params.sourcePath,
+    finalPath: params.finalPath,
+    initialize: params.sourcePath
+      ? undefined
+      : async (stagingPath, signal) => {
+          logger.sync.info('[umu] Initializing a fresh staged UMU prefix');
+          const initialized = await initializePrefixWithUmuRun(
+            params.libraryInfo,
+            params.umuId,
+            stagingPath,
+            '[umu migration prefix-init]',
+            signal
+          );
+          if (!initialized.success) {
+            throw new Error(
+              initialized.error ?? 'UMU could not initialize the Wine prefix'
+            );
+          }
+        },
+    commit: params.commit ?? ((info) => saveLibraryInfo(params.appID, info)),
+  });
+
+/** Migrate a legacy prefix through a validated sibling staging directory. */
 export async function migrateToUmu(
   appID: number,
-  oldSteamAppId?: number
-): Promise<{ success: boolean; error?: string }> {
-  console.log(
-    `[umu] Migrating game ${appID} from legacy Steam prefix to UMU...`
-  );
-
-  if (!isLinux()) {
-    return { success: false, error: 'Only available on Linux' };
-  }
-
+  oldSteamAppId?: number,
+  updates?: Partial<LibraryInfo>
+): Promise<{ success: boolean; error?: string; libraryInfo?: LibraryInfo }> {
+  if (!isLinux()) return { success: false, error: 'Only available on Linux' };
   const libraryInfo = loadLibraryInfo(appID);
-  if (!libraryInfo) {
-    return { success: false, error: 'Game not found' };
+  if (!libraryInfo) return { success: false, error: 'Game not found' };
+
+  const legacyLaunchEnv = parseLeadingLaunchEnvFromArguments(
+    libraryInfo.launchArguments
+  );
+  const configuredLegacyPrefix =
+    libraryInfo.launchEnv?.WINEPREFIX ?? legacyLaunchEnv.WINEPREFIX;
+  const configuredCompatDataPath =
+    libraryInfo.launchEnv?.STEAM_COMPAT_DATA_PATH ??
+    legacyLaunchEnv.STEAM_COMPAT_DATA_PATH;
+  const legacyShortcutExecutable = libraryInfo.launchExecutable;
+  const legacyShortcutName = libraryInfo.version?.trim()
+    ? `${libraryInfo.name} (${libraryInfo.version})`
+    : libraryInfo.name;
+  Object.assign(libraryInfo, updates);
+  if (libraryInfo.launchEnv) {
+    const migratedLaunchEnv = { ...libraryInfo.launchEnv };
+    delete migratedLaunchEnv.WINEPREFIX;
+    delete migratedLaunchEnv.STEAM_COMPAT_DATA_PATH;
+    libraryInfo.launchEnv =
+      Object.keys(migratedLaunchEnv).length > 0 ? migratedLaunchEnv : undefined;
   }
 
   if (!libraryInfo.umu) {
     const fallbackUmuId = oldSteamAppId
-      ? (`steam:${appID}` as const)
+      ? (`steam:${oldSteamAppId}` as const)
       : (`umu:${appID}` as const);
-    libraryInfo.umu = {
-      umuId: fallbackUmuId,
-      winePrefixPath: getUmuWinePrefix(fallbackUmuId),
-    };
-    console.log(
-      `[umu] No UMU configuration found for ${appID}, created fallback config with umuId=${fallbackUmuId}`
-    );
+    libraryInfo.umu = { umuId: fallbackUmuId };
+  }
+  if (oldSteamAppId !== undefined) {
+    libraryInfo.umu.steamShortcutReaddId = oldSteamAppId;
+    libraryInfo.umu.steamShortcutLegacyExecutable = legacyShortcutExecutable;
+    libraryInfo.umu.steamShortcutLegacyName = legacyShortcutName;
   }
   const effectiveDllOverrides = getEffectiveDllOverrides(libraryInfo);
   if (effectiveDllOverrides.length > 0) {
@@ -1403,179 +1101,95 @@ export async function migrateToUmu(
       dllOverrides: effectiveDllOverrides,
     };
   }
-
-  // Remove any wineprefix=... from launch arguments (UMU uses its own prefix)
   if (libraryInfo.launchArguments) {
     libraryInfo.launchArguments = libraryInfo.launchArguments
-      .replace(/WINEPREFIX=\S*\s?/gi, '')
+      .replace(
+        /(?:^|\s)WINEPREFIX=(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]*)/gi,
+        ' '
+      )
       .replace(/\s+/g, ' ')
       .trim();
   }
 
-  const homeDir = getHomeDir();
-  if (!homeDir) {
-    return { success: false, error: 'Home directory not found' };
-  }
-
   const { umuId } = libraryInfo.umu;
-  const newPrefixPath = getUmuWinePrefix(umuId);
-  let oldPrefixPath: string | undefined;
-
-  if (oldSteamAppId) {
-    oldPrefixPath = path.join(
-      homeDir,
-      '.steam',
-      'steam',
-      'steamapps',
-      'compatdata',
-      oldSteamAppId.toString()
-    );
-  }
-
-  if (!oldPrefixPath) {
-    console.log(
-      '[umu] Old Steam app ID not provided, initializing fresh UMU prefix with umu-run'
-    );
-    const initResult = await initializePrefixWithUmuRun(
-      libraryInfo,
-      umuId,
-      newPrefixPath,
-      '[umu migration prefix-init]'
-    );
-    if (!initResult.success) {
-      return { success: false, error: initResult.error };
-    }
-    libraryInfo.umu = {
-      ...libraryInfo.umu,
-      winePrefixPath: newPrefixPath,
-    };
-    saveLibraryInfo(appID, libraryInfo);
-    return { success: true };
-  }
-
-  if (!fs.existsSync(oldPrefixPath)) {
-    console.log(
-      '[umu] Old prefix not found, initializing fresh UMU prefix with umu-run'
-    );
-    const initResult = await initializePrefixWithUmuRun(
-      libraryInfo,
-      umuId,
-      newPrefixPath,
-      '[umu migration prefix-init]'
-    );
-    if (!initResult.success) {
-      return { success: false, error: initResult.error };
-    }
-    libraryInfo.umu = {
-      ...libraryInfo.umu,
-      winePrefixPath: newPrefixPath,
-    };
-    saveLibraryInfo(appID, libraryInfo);
-    return { success: true };
-  }
-
-  try {
-    // Ensure parent directory exists
-    const parentDir = path.dirname(newPrefixPath);
-    if (!fs.existsSync(parentDir)) {
-      fs.mkdirSync(parentDir, { recursive: true });
-    }
-
-    // Copy the prefix
-    console.log(
-      `[umu] Copying prefix from ${oldPrefixPath} to ${newPrefixPath}`
-    );
-    await copyDirectory(oldPrefixPath, newPrefixPath);
-
-    // Update library info
-    libraryInfo.umu = {
-      ...libraryInfo.umu,
-      winePrefixPath: newPrefixPath,
-    };
-    saveLibraryInfo(appID, libraryInfo);
-
-    console.log('[umu] Migration completed successfully');
-    return { success: true };
-  } catch (error) {
-    console.error('[umu] Migration failed:', error);
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
-}
-
-/**
- * Copy directory recursively
- */
-async function copyDirectory(src: string, dest: string): Promise<void> {
-  if (!fs.existsSync(dest)) {
-    fs.mkdirSync(dest, { recursive: true });
-  }
-
-  const entries = fs.readdirSync(src, { withFileTypes: true });
-
-  for (const entry of entries) {
-    const srcPath = path.join(src, entry.name);
-    const destPath = path.join(dest, entry.name);
-
-    if (entry.isSymbolicLink()) {
-      const linkTarget = fs.readlinkSync(srcPath);
-      fs.symlinkSync(linkTarget, destPath);
-    } else if (entry.isDirectory()) {
-      await copyDirectory(srcPath, destPath);
-    } else {
-      fs.copyFileSync(srcPath, destPath);
-    }
-  }
-}
-
-/**
- * Register UMU IPC handlers
- */
-export function registerUmuHandlers() {
-  // Check if UMU is installed
-  ipcMain.handle('app:check-umu-installed', async () => {
-    return await isUmuInstalled();
+  const finalPath = getLibraryUmuWinePrefix(libraryInfo);
+  const sourcePath = resolveLegacyPrefixSource({
+    steamCompatDataPath: oldSteamAppId
+      ? path.join(getCompatDataDir(oldSteamAppId), oldSteamAppId.toString())
+      : undefined,
+    configuredCompatDataPath,
+    configuredPrefix: configuredLegacyPrefix,
   });
 
-  // Install UMU
-  ipcMain.handle('app:install-umu', async () => {
-    return await installUmu();
-  });
-
-  // Launch game with UMU
-  ipcMain.handle('app:launch-with-umu', async (_, appID: number) => {
-    const libraryInfo = loadLibraryInfo(appID);
-    if (!libraryInfo) {
-      return { success: false, error: 'Game not found' };
-    }
-
-    // Check if migration is needed
-    if (!libraryInfo.umu) {
-      console.log('[umu] No UMU configuration found, cannot launch with UMU');
-      return {
-        success: false,
-        error: 'No UMU configuration found, cannot launch with UMU',
-      };
-    }
-
-    return await launchWithUmu(libraryInfo);
-  });
-
-  // Install redistributables with UMU
-  ipcMain.handle(
-    'app:install-redistributables-umu',
-    async (_, appID: number) => {
-      return await installRedistributablesWithUmu(appID);
-    }
+  const result = await runElectronEffect(
+    Effect.either(
+      stagedPrefixMigration({
+        appID,
+        libraryInfo,
+        sourcePath,
+        finalPath,
+        umuId,
+      })
+    )
   );
+  if (result._tag === 'Left') {
+    logger.sync.error('[umu] Migration failed:', result.left);
+    return { success: false, error: result.left.message };
+  }
+  logger.sync.info('[umu] Migration completed successfully');
+  return { success: true, libraryInfo: result.right };
+}
 
-  // Migrate game to UMU
-  ipcMain.handle(
-    'app:migrate-to-umu',
-    async (_, appID: number, oldSteamAppId?: number) => {
-      return await migrateToUmu(appID, oldSteamAppId);
-    }
+const withUmuBoundary = <A>(
+  operation: () => Promise<A>
+): Effect.Effect<A, PlatformError> =>
+  Effect.tryPromise({
+    try: operation,
+    catch: (cause) =>
+      new PlatformError({
+        message: formatError(cause),
+        platform: process.platform,
+      }),
+  });
+
+/** Define UMU procedures. */
+export function registerUmuHandlers() {
+  return router(
+    procedure(ElectronRpc.app.checkUmuInstalled, () =>
+      runUmuBoundary(withUmuBoundary(isUmuInstalled))
+    ),
+    procedure(ElectronRpc.app.installUmu, () =>
+      runUmuBoundary(withUmuBoundary(installUmu))
+    ),
+    procedure(ElectronRpc.app.launchWithUmu, (appID: number) =>
+      runUmuBoundary(
+        Effect.gen(function* () {
+          const libraryInfo = loadLibraryInfo(appID);
+          if (!libraryInfo?.umu) {
+            return yield* Effect.fail(
+              new PlatformError({
+                message: 'Game is not configured for UMU',
+                platform: process.platform,
+              })
+            );
+          }
+          return yield* withUmuBoundary(() => launchWithUmu(libraryInfo));
+        })
+      )
+    ),
+    ipcProcedure(
+      ElectronRpc.app.installRedistributablesUmu,
+      (_, appID: number) =>
+        runUmuBoundary(
+          withUmuBoundary(() => installRedistributablesWithUmu(appID))
+        )
+    ),
+    ipcProcedure(
+      ElectronRpc.app.migrateToUmu,
+      (_, appID: number, oldSteamAppId?: number) =>
+        runUmuBoundary(
+          withUmuBoundary(() => migrateToUmu(appID, oldSteamAppId))
+        )
+    )
   );
 }

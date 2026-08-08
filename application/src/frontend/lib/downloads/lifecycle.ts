@@ -1,27 +1,30 @@
+import { DownloadError, formatError } from '@ogi-sdk/errors';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
+import { get } from 'svelte/store';
+import { getConfigClientOption } from '@/frontend/lib/config/client';
+import { resetButtonOnExit } from '@/frontend/lib/downloads/button-state';
+import { ALL_SERVICES } from '@/frontend/lib/downloads/services';
+import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 import {
   createNotification,
   currentDownloads,
-  setupLogs,
   type DownloadStatusAndInfo,
-} from '@/frontend/store';
-import { get } from 'svelte/store';
-import { getConfigClientOption } from '@/frontend/lib/config/client';
-import { ALL_SERVICES } from '@/frontend/lib/downloads/services';
-import {
-  resolveTorrentDownloadHandler,
-  type TorrentClient,
-} from '@/frontend/lib/downloads/routing';
-import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
+  setupLogs,
+} from '@/frontend/store.svelte';
+
+const logger = createLogger(LOGGER_PREFIXES.frontend);
 
 /**
  * Resolves download handler from config, finds the matching service, and starts the download.
- * Resets the button and notifies on failure if startDownload throws.
+ * Preserves failures for callers that need to react to whether the download started.
+ * The download button is reset whenever the service exits, including defects.
  * @param result - Search result with addon and download URL/type
  * @param appID - Application ID for the download
  * @param event - Mouse event (used to resolve button if htmlButton not provided)
  * @param htmlButton - Optional button element (e.g. when called recursively)
  */
-export async function startDownload(
+export function startDownloadEffect(
   result: SearchResultWithAddon,
   appID: number,
   event: MouseEvent | null,
@@ -30,7 +33,6 @@ export async function startDownload(
   const button =
     htmlButton ?? (event?.currentTarget as HTMLButtonElement | null);
   const resolvedButton = button instanceof HTMLButtonElement ? button : null;
-
   const resetButton = () => {
     if (resolvedButton) {
       resolvedButton.textContent = 'Download';
@@ -38,61 +40,81 @@ export async function startDownload(
     }
   };
 
-  let downloadHandler: string = result.downloadType;
-  if (downloadHandler === 'torrent' || downloadHandler === 'magnet') {
-    const generalOptions = getConfigClientOption('general') as any;
-    const torrentClient: TorrentClient =
-      (generalOptions ? generalOptions.torrentClient : null) ?? 'disable';
-    const resolvedHandler = resolveTorrentDownloadHandler(
-      downloadHandler,
-      torrentClient
-    );
+  return resetButtonOnExit(
+    Effect.gen(function* () {
+      let downloadHandler: string = result.downloadType;
+      if (downloadHandler === 'torrent' || downloadHandler === 'magnet') {
+        const generalOptions = getConfigClientOption<{
+          torrentClient?: string;
+        }>('general');
+        const torrentClient = generalOptions?.torrentClient ?? 'disable';
+        if (torrentClient === 'disable') {
+          return yield* Effect.fail(
+            new DownloadError({
+              message: 'Torrenting is disabled in the settings.',
+            })
+          );
+        }
+        if (
+          torrentClient === 'real-debrid' ||
+          torrentClient === 'all-debrid' ||
+          torrentClient === 'torbox' ||
+          torrentClient === 'premiumize'
+        ) {
+          downloadHandler = `${torrentClient}-${downloadHandler}`;
+        }
+      }
 
-    if (!resolvedHandler) {
-      createNotification({
-        id: Math.random().toString(36).substring(7),
-        type: 'error',
-        message: 'Torrenting is disabled in the settings.',
-      });
-      resetButton();
-      return;
-    }
+      const sanitizedResult = {
+        ...result,
+        name: result.name.replace(/[\\/:*?"<>|]/g, '-'),
+      };
+      const service = ALL_SERVICES.find((candidate) =>
+        candidate.types.includes(downloadHandler)
+      );
+      logger.sync.info('Service:', service);
+      if (!service) {
+        return yield* Effect.fail(
+          new DownloadError({
+            message: `No service found for download type: ${downloadHandler}`,
+          })
+        );
+      }
 
-    downloadHandler = resolvedHandler;
-  }
+      if (resolvedButton) {
+        resolvedButton.textContent = 'Downloading...';
+        resolvedButton.disabled = true;
+      }
+      yield* service.startDownload(
+        sanitizedResult,
+        appID,
+        event,
+        resolvedButton ?? undefined
+      );
+    }),
+    resetButton
+  );
+}
 
-  // Service-based architecture: find and delegate to the appropriate service
-  const svc = ALL_SERVICES.find((s) => s.types.includes(downloadHandler));
-  console.log('Service:', svc);
-  if (!svc) {
-    // If no service is found for this download type, log an error and reset button
-    console.error(`No service found for download type: ${downloadHandler}`);
-    resetButton();
-    return;
-  }
-
-  // Set button state only after confirming a service exists
-  if (resolvedButton) {
-    resolvedButton.textContent = 'Downloading...';
-    resolvedButton.disabled = true;
-  }
-
-  try {
-    await svc.startDownload(
-      result,
-      appID,
-      event,
-      resolvedButton ?? undefined
-    );
-  } catch (err) {
-    resetButton();
-    console.error('startDownload failed:', err);
-    createNotification({
-      id: Math.random().toString(36).substring(7),
-      type: 'error',
-      message: err instanceof Error ? err.message : 'Download failed.',
-    });
-  }
+/** Starts a download and reports failures through the standard notification UI. */
+export function startDownload(
+  result: SearchResultWithAddon,
+  appID: number,
+  event: MouseEvent | null,
+  htmlButton?: HTMLButtonElement
+) {
+  return startDownloadEffect(result, appID, event, htmlButton).pipe(
+    Effect.catchAll((error) =>
+      Effect.sync(() => {
+        logger.sync.error('startDownload failed:', error);
+        createNotification({
+          id: Math.random().toString(36).substring(7),
+          type: 'error',
+          message: formatError(error),
+        });
+      })
+    )
+  );
 }
 
 /**
