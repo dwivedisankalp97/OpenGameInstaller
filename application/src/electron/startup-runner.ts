@@ -1,9 +1,10 @@
 import { formatError, UpdateError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import { app, BrowserWindow } from 'electron';
-import { join } from 'path';
+import { BrowserWindow } from 'electron';
+import { pathToFileURL } from 'url';
 import { execute as executeMigrations } from '@/electron/migrations.js';
+import { getAppResourcePath } from '@/electron/manager/manager.paths.js';
 import {
   reinstallAddonDependencies,
   removeCachedAppUpdates,

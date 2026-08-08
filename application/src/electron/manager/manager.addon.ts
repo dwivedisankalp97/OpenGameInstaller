@@ -21,8 +21,6 @@ const logger = createLogger(LOGGER_PREFIXES.electron);
 export class Addon extends ExecutorAddon {
   static readonly running = new Map<string, Addon>();
 
-  private stopping = false;
-
   private static stripAnsi(input: string): string {
     return input.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '');
   }

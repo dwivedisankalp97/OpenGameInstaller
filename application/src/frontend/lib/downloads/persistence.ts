@@ -61,19 +61,6 @@ function recordPath(id: string) {
   return `${PERSIST_DIR}/${id}.json`;
 }
 
-function isSafePersistedFileName(name: unknown): name is string {
-  return (
-    typeof name === 'string' &&
-    name.trim().length > 0 &&
-    name !== '.' &&
-    name !== '..' &&
-    !name.includes('/') &&
-    !name.includes('\\') &&
-    !name.includes('\0') &&
-    !name.includes(':')
-  );
-}
-
 function saveRecord(download: DownloadStatusAndInfo, force = false) {
   try {
     const now = Date.now();

@@ -1,6 +1,7 @@
 <script lang="ts">
 import type { LibraryInfo, SearchResult, StoreData } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import sanitizeHtml from 'sanitize-html';
 import { onMount } from 'svelte';
 import { fly, slide } from 'svelte/transition';
 import AddonPicture from '@/frontend/components/AddonPicture.svelte';
@@ -126,6 +127,9 @@ let activeDownload = $derived(
   $currentDownloads.find(
     (download) => download.appID === appID && download.status !== 'error'
   )
+);
+let sanitizedDescription = $derived(
+  sanitizeHtml(gameData?.description ?? '')
 );
 
 // Helper function to format download speed

@@ -4,7 +4,8 @@ import type { ConfigurationFile } from '@ogi-sdk/connect';
 import { Effect } from 'effect';
 import { app, BrowserWindow, globalShortcut, ipcMain, shell } from 'electron';
 import fs, { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { isAbsolute, join, relative, resolve } from 'path';
 import { startAddons } from '@/electron/handlers/handler.addon.js';
 import {
   type ExecuteWrapperResult,
@@ -23,7 +24,12 @@ import {
 } from '@/electron/lib/single-instance-launch.js';
 import { Addon } from '@/electron/manager/manager.addon.js';
 import { waitForAddonsConfigured } from '@/electron/manager/manager.addon-readiness.js';
-import { __dirname, isDev } from '@/electron/manager/manager.paths.js';
+import {
+  __dirname,
+  getApplicationRoot,
+  getAppResourcePath,
+  isDev,
+} from '@/electron/manager/manager.paths.js';
 import { stopClient } from '@/electron/manager/manager.webtorrent.js';
 import { createElectronRouter } from '@/electron/rpc/router.js';
 import { registerElectronRpcHandlers } from '@/electron/rpc/server.js';
@@ -114,12 +120,6 @@ async function launchGameById(gameId: number, wrapperCommand?: string | null) {
       return;
     }
     await startAddonRuntime();
-
-    // Load the main app with the game ID in the query params
-    // The Svelte frontend will detect this and show the GameLaunchOverlay
-    const baseUrl = isDev()
-      ? `http://localhost:8080`
-      : `file://${join(app.getAppPath(), 'out', 'renderer', 'index.html')}`;
 
     logger.sync.info('Direct wrapper command: ' + wrapperCommand);
 
@@ -519,16 +519,6 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
     show: false,
   });
 
-  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(navigationUrl);
-    } catch {
-      event.preventDefault();
-      logger.sync.error('Blocked navigation to malformed URL:', navigationUrl);
-      return;
-    }
-  );
   mainWindow.webContents.on('render-process-gone', (_, details) => {
     console.error('[renderer] render process gone:', details);
   });

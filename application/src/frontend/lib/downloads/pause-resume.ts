@@ -3,6 +3,7 @@ import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Deferred, Effect } from 'effect';
 import { get } from 'svelte/store';
 import { runDetached } from '@/frontend/lib/core/runtime';
+import { normalizeErrorMessage } from '@/frontend/lib/core/errors';
 import {
   getDownloadItem,
   updateDownloadStatus,
@@ -42,7 +43,10 @@ function pausedStateFor(download: DownloadStatusAndInfo): PausedDownloadState {
     downloadInfo: { ...download },
     pausedAt: Date.now(),
     originalDownloadURL: download.originalDownloadURL || downloadURL,
-    files: download.downloadType === 'direct' ? download.files : undefined,
+    files:
+      download.downloadType === 'direct' || download.usedDebridService
+        ? download.files
+        : undefined,
   };
 }
 
@@ -101,7 +105,8 @@ function enqueueRemainingPausedDownloads(resumedId: string) {
       if (!latest || latest.status !== 'paused') continue;
       const state = pausedStateFor(latest);
       const hasFiles =
-        latest.downloadType === 'direct' && !!latest.files?.length;
+        (latest.downloadType === 'direct' || !!latest.usedDebridService) &&
+        !!latest.files?.length;
       if (!state.originalDownloadURL && !hasFiles) continue;
       pausedDownloadStates.set(latest.id, state);
       yield* restartDownload(state, pausedDownloadStates);
@@ -127,10 +132,15 @@ export function pauseDownload(downloadId: string) {
     const pausedState = pausedStateFor(download);
     pausedDownloadStates.set(downloadId, pausedState);
     updateDownloadStatus(downloadId, { status: 'paused' });
+    let pauseErrorMessage = 'Failed to pause download';
     const paused = yield* backendAction(download, 'pause').pipe(
-      Effect.catchAll((error) =>
+      Effect.catchAll((pauseError) =>
         Effect.sync(() => {
-          logger.sync.error(formatError(error));
+          pauseErrorMessage = normalizeErrorMessage(
+            pauseError,
+            pauseErrorMessage
+          );
+          logger.sync.error(pauseErrorMessage);
           return false;
         })
       )
@@ -138,14 +148,10 @@ export function pauseDownload(downloadId: string) {
     if (!paused) {
       pausedDownloadStates.delete(downloadId);
       updateDownloadStatus(downloadId, { status: 'downloading' });
-      const errorMessage = normalizeErrorMessage(
-        pauseError,
-        'Failed to pause download'
-      );
       createNotification({
         id: Math.random().toString(36).substring(2, 9),
         type: 'error',
-        message: `${errorMessage}: ${download.name}`,
+        message: `${pauseErrorMessage}: ${download.name}`,
       });
       return false;
     }

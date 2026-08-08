@@ -3,7 +3,10 @@ import { Effect } from 'effect';
 import { getConfigClientOption } from '@/frontend/lib/config/client';
 import { getDownloadPath } from '@/frontend/lib/core/fs';
 import { finalizeDownloadCard } from '@/frontend/lib/downloads/events';
-import { safeDownloadPath } from '@/frontend/lib/downloads/paths';
+import {
+  safeDownloadPath,
+  sanitizePathSegment,
+} from '@/frontend/lib/downloads/paths';
 import { BaseService } from '@/frontend/lib/downloads/services/BaseService';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
@@ -14,6 +17,10 @@ type TorboxTorrent = {
   id: number;
   hash: string;
   download_finished: boolean;
+  files?: Array<{
+    id: number;
+    name: string;
+  }>;
 };
 type TorboxTorrentListResponse = {
   success: boolean;
@@ -32,6 +39,72 @@ const torboxRpc = <A, E>(operation: Effect.Effect<A, E>, message: string) =>
         })
     )
   );
+
+function sanitizeRelativePath(path: string, fallback: string): string {
+  const segments = path
+    .replace(/[/\\]+/g, '/')
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment && segment !== '.' && segment !== '..')
+    .map((segment, index) =>
+      sanitizePathSegment(segment || `${fallback}-${index}`)
+    );
+
+  return segments.join('/') || sanitizePathSegment(fallback);
+}
+
+function dedupeRelativePaths(paths: string[]): string[] {
+  const seen = new Map<string, number>();
+  const outputs = new Set<string>();
+
+  return paths.map((path) => {
+    const key = path.toLowerCase();
+    const count = seen.get(key) ?? 0;
+    seen.set(key, count + 1);
+
+    if (count === 0 && !outputs.has(key)) {
+      outputs.add(key);
+      return path;
+    }
+
+    const slash = path.lastIndexOf('/');
+    const directory = slash >= 0 ? path.slice(0, slash + 1) : '';
+    const filename = slash >= 0 ? path.slice(slash + 1) : path;
+    const dot = filename.lastIndexOf('.');
+    let suffix = count + 1;
+
+    while (true) {
+      const candidateName =
+        dot > 0
+          ? `${filename.slice(0, dot)}_${suffix}${filename.slice(dot)}`
+          : `${filename}_${suffix}`;
+      const candidate = `${directory}${candidateName}`;
+      const candidateKey = candidate.toLowerCase();
+      if (!outputs.has(candidateKey)) {
+        outputs.add(candidateKey);
+        return candidate;
+      }
+      suffix++;
+    }
+  });
+}
+
+function getTorboxTorrentById(torboxApiKey: string, torrentId: number) {
+  return torboxRpc(
+    electronRpc.app.axios<TorboxTorrentListResponse>({
+      url: `${BASE_URL}/api/torrents/mylist?bypass_cache=true`,
+      method: 'get',
+      headers: { Authorization: `Bearer ${torboxApiKey}` },
+    }),
+    'Failed to fetch TorBox torrent metadata'
+  ).pipe(
+    Effect.map((list) =>
+      list.data.success
+        ? list.data.data.find((torrent) => torrent.id === torrentId)
+        : undefined
+    )
+  );
+}
 
 export class TorboxService extends BaseService {
   readonly types = ['torbox-magnet', 'torbox-torrent'];
@@ -169,6 +242,7 @@ export class TorboxService extends BaseService {
 
       const tempId = this.queueRequestDownload(result, appID, 'torbox');
       let finalTorrentId = torrent_id;
+      let readyTorrent: TorboxTorrent | undefined;
       if (!finalTorrentId) {
         for (let attempt = 0; attempt < 217; attempt++) {
           const list = yield* torboxRpc(
@@ -183,11 +257,17 @@ export class TorboxService extends BaseService {
             ? list.data.data.find((item) => item.hash === torrentHash)
             : undefined;
           if (torrent?.download_finished) {
+            readyTorrent = torrent;
             finalTorrentId = torrent.id;
             break;
           }
           yield* Effect.sleep(3000);
         }
+      } else {
+        readyTorrent = yield* getTorboxTorrentById(
+          torboxApiKey,
+          finalTorrentId
+        );
       }
       if (!finalTorrentId) {
         return yield* Effect.fail(
@@ -196,6 +276,67 @@ export class TorboxService extends BaseService {
             service: 'torbox',
           })
         );
+      }
+
+      const torboxFiles =
+        readyTorrent?.files?.filter(
+          (file) => Number.isFinite(file.id) && file.name?.trim()
+        ) ?? [];
+
+      if (torboxFiles.length > 0) {
+        const basePath = safeDownloadPath(getDownloadPath(), result.name);
+        const relativePaths = dedupeRelativePaths(
+          torboxFiles.map((file, index) =>
+            sanitizeRelativePath(file.name, `torbox-file-${index + 1}`)
+          )
+        );
+        const downloadJobs = torboxFiles.map((file, index) => {
+          const fileUrl = new URL(`${BASE_URL}/api/torrents/requestdl`);
+          fileUrl.searchParams.set('token', torboxApiKey);
+          fileUrl.searchParams.set('torrent_id', finalTorrentId.toString());
+          fileUrl.searchParams.set('file_id', file.id.toString());
+          fileUrl.searchParams.set('redirect', 'true');
+          fileUrl.searchParams.set('append_name', 'true');
+
+          return {
+            link: fileUrl.toString(),
+            path: `${basePath}${relativePaths[index]}`,
+            headers: { 'OGI-Parallel-Limit': '1' },
+          };
+        });
+
+        const handshake = yield* torboxRpc(
+          electronRpc.ddl.download(downloadJobs),
+          'Failed to start TorBox download'
+        );
+        if (handshake.status === 'error' || !handshake.id) {
+          currentDownloads.update((downloads) =>
+            downloads.filter((download) => download.id !== tempId)
+          );
+          return yield* Effect.fail(
+            new DebridError({
+              message: 'Failed to download the torrent.',
+              service: 'torbox',
+            })
+          );
+        }
+
+        this.updateDownloadRequested(
+          handshake,
+          tempId,
+          downloadJobs[0]?.link,
+          relativePaths.length === 1 ? downloadJobs[0].path : basePath,
+          'torbox',
+          result,
+          relativePaths.map((name, index) => ({
+            name,
+            path: downloadJobs[index].path,
+            downloadURL: downloadJobs[index].link,
+            headers: downloadJobs[index].headers,
+          }))
+        );
+        yield* finalizeDownloadCard(handshake.id);
+        return;
       }
 
       const url = new URL(`${BASE_URL}/api/torrents/requestdl`);

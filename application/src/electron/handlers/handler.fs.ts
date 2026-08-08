@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as fsAsync from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { FileSystemError, formatError } from '@ogi-sdk/errors';
 import { Effect } from 'effect';
 import { dialog, ipcMain, shell } from 'electron';
@@ -14,8 +14,7 @@ import {
 } from '@/electron/runtime.js';
 import { ElectronRpc } from '@/lib/electron-rpc.js';
 
-const resolvePath = (value: string): string =>
-  value.startsWith('./') ? join(__dirname, value) : value;
+const resolvePath = (value: string): string => resolveFsPath(value);
 
 const fsTry = <A>(
   path: string,
@@ -99,10 +98,6 @@ const extractArchive = (arg: {
     }
     return arg.outputDir;
   });
-
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function isAppRelativePath(pathInput: string): boolean {
   return pathInput.startsWith('./') || pathInput.startsWith('.\\');

@@ -6,7 +6,6 @@ import { readFileSync, writeFileSync } from 'fs';
 import * as fs from 'fs/promises';
 import { join } from 'path';
 import { restartAddonServer } from '@/electron/handlers/handler.addon.js';
-import { isLocalAddonSource } from '@/electron/manager/manager.addon-paths.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
 import { addonServer } from '@/electron/server/addon-server.js';
 
